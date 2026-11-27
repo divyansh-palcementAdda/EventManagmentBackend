@@ -84,6 +84,7 @@ public class BulkPassService {
     private final EmailOutboxRepository emailOutboxRepository;
     private final EventDayRepository eventDayRepository;
     private final AuditLogService auditLogService;
+    private final WhatsAppNotificationService whatsAppNotificationService;
 
     @PreAuthorize("hasAuthority('PASS_VIEW')")
     @Transactional(readOnly = true)
@@ -107,7 +108,8 @@ public class BulkPassService {
 
         boolean hasFilter = (search != null && !search.trim().isEmpty())
                 || status != null
-                || (categoryCode != null && !categoryCode.trim().isEmpty() && !"ALL".equalsIgnoreCase(categoryCode.trim()))
+                || (categoryCode != null && !categoryCode.trim().isEmpty()
+                        && !"ALL".equalsIgnoreCase(categoryCode.trim()))
                 || (checkInStatus != null && !checkInStatus.isBlank() && !"ALL".equalsIgnoreCase(checkInStatus))
                 || eventDayId != null
                 || fromSequence != null
@@ -137,7 +139,8 @@ public class BulkPassService {
             }
 
             Specification<EventPass> baseSpec = PassSpecification.filterPasses(
-                    eventId, search, status, categoryCode, fromSequence, toSequence, eventDay, checkInStatus, checkedInPassIds);
+                    eventId, search, status, categoryCode, fromSequence, toSequence, eventDay, checkInStatus,
+                    checkedInPassIds);
             total = passRepository.count(baseSpec);
 
             if (status != null) {
@@ -160,24 +163,29 @@ public class BulkPassService {
                 }
             } else {
                 Specification<EventPass> availSpec = PassSpecification.filterPasses(
-                        eventId, search, PassStatus.NOT_ACTIVATED, categoryCode, fromSequence, toSequence, eventDay, checkInStatus, checkedInPassIds);
+                        eventId, search, PassStatus.NOT_ACTIVATED, categoryCode, fromSequence, toSequence, eventDay,
+                        checkInStatus, checkedInPassIds);
                 available = passRepository.count(availSpec);
 
                 Specification<EventPass> actSpec = PassSpecification.filterPasses(
-                        eventId, search, PassStatus.ACTIVATED, categoryCode, fromSequence, toSequence, eventDay, checkInStatus, checkedInPassIds);
+                        eventId, search, PassStatus.ACTIVATED, categoryCode, fromSequence, toSequence, eventDay,
+                        checkInStatus, checkedInPassIds);
                 activated = passRepository.count(actSpec);
 
                 Specification<EventPass> revSpec = PassSpecification.filterPasses(
-                        eventId, search, PassStatus.REVOKED, categoryCode, fromSequence, toSequence, eventDay, checkInStatus, checkedInPassIds);
+                        eventId, search, PassStatus.REVOKED, categoryCode, fromSequence, toSequence, eventDay,
+                        checkInStatus, checkedInPassIds);
                 revoked = passRepository.count(revSpec);
             }
 
             if ("NOT_CHECKED_IN".equalsIgnoreCase(checkInStatus)) {
                 checkedIn = 0;
             } else {
-                Set<UUID> allCheckedInIds = checkedInPassIds != null ? checkedInPassIds : checkInRepository.findCheckedInPassIdsByEventId(eventId);
+                Set<UUID> allCheckedInIds = checkedInPassIds != null ? checkedInPassIds
+                        : checkInRepository.findCheckedInPassIdsByEventId(eventId);
                 Specification<EventPass> chkSpec = PassSpecification.filterPasses(
-                        eventId, search, status, categoryCode, fromSequence, toSequence, eventDay, "CHECKED_IN", allCheckedInIds);
+                        eventId, search, status, categoryCode, fromSequence, toSequence, eventDay, "CHECKED_IN",
+                        allCheckedInIds);
                 checkedIn = passRepository.count(chkSpec);
             }
         }
@@ -190,14 +198,13 @@ public class BulkPassService {
                 PassStatus st = (PassStatus) row[1];
                 long count = ((Number) row[2]).longValue();
 
-                PassStatsResponse.CategoryStats cs = categoryStats.computeIfAbsent(cat, k ->
-                        PassStatsResponse.CategoryStats.builder()
+                PassStatsResponse.CategoryStats cs = categoryStats.computeIfAbsent(cat,
+                        k -> PassStatsResponse.CategoryStats.builder()
                                 .total(0)
                                 .available(0)
                                 .activated(0)
                                 .revoked(0)
-                                .build()
-                );
+                                .build());
                 cs.setTotal(cs.getTotal() + count);
                 if (st == PassStatus.ACTIVATED) {
                     cs.setActivated(cs.getActivated() + count);
@@ -247,7 +254,8 @@ public class BulkPassService {
             Long fromSequence,
             Long toSequence,
             UUID dayId) {
-        return exportPasses(eventId, status, category != null ? category.name() : null, fromSequence, toSequence, dayId);
+        return exportPasses(eventId, status, category != null ? category.name() : null, fromSequence, toSequence,
+                dayId);
     }
 
     @PreAuthorize("hasAuthority('PASS_VIEW')")
@@ -265,7 +273,8 @@ public class BulkPassService {
 
         List<EventPass> passes;
         if (fromSequence != null && toSequence != null) {
-            passes = passRepository.findByEventIdAndSequenceNumberBetweenOrderBySequenceNumberAsc(eventId, fromSequence, toSequence);
+            passes = passRepository.findByEventIdAndSequenceNumberBetweenOrderBySequenceNumberAsc(eventId, fromSequence,
+                    toSequence);
         } else if (status != null) {
             passes = passRepository.findByEventIdAndStatusOrderBySequenceNumberAsc(eventId, status);
         } else {
@@ -276,7 +285,8 @@ public class BulkPassService {
         return passes.stream()
                 .filter(p -> status == null || p.getStatus() == status)
                 .filter(p -> matchesCategory(p, category))
-                .filter(p -> dayId == null || p.getValidDays().isEmpty() || p.getValidDays().stream().anyMatch(d -> d.getId().equals(dayId)))
+                .filter(p -> dayId == null || p.getValidDays().isEmpty()
+                        || p.getValidDays().stream().anyMatch(d -> d.getId().equals(dayId)))
                 .map(p -> toExportItem(p, event))
                 .collect(Collectors.toList());
     }
@@ -286,8 +296,8 @@ public class BulkPassService {
         String attendeeEmail = pass.getAttendee() != null ? pass.getAttendee().getEmail() : null;
         String attendeeMobile = pass.getAttendee() != null ? pass.getAttendee().getMobileNumber() : null;
 
-        List<EventDayResponse> validDays = pass.getValidDays() == null ? Collections.emptyList() :
-                pass.getValidDays().stream()
+        List<EventDayResponse> validDays = pass.getValidDays() == null ? Collections.emptyList()
+                : pass.getValidDays().stream()
                         .sorted(Comparator.comparingInt(EventDay::getDayNumber))
                         .map(d -> EventDayResponse.builder()
                                 .id(d.getId())
@@ -297,12 +307,15 @@ public class BulkPassService {
                                 .build())
                         .collect(Collectors.toList());
 
-        String catName = pass.getPassCategory() != null ? pass.getPassCategory().getName() :
-                (pass.getEventCategory() != null && pass.getEventCategory().getCategory() != null ? pass.getEventCategory().getCategory().getName() : pass.getCategory());
+        String catName = pass.getPassCategory() != null ? pass.getPassCategory().getName()
+                : (pass.getEventCategory() != null && pass.getEventCategory().getCategory() != null
+                        ? pass.getEventCategory().getCategory().getName()
+                        : pass.getCategory());
         boolean noQr = isNoQrPass(pass);
         boolean qrReq = !noQr;
-        var actMode = noQr ? com.app.eventmanagmentsystem.model.enums.ActivationMode.NO_QR_WALK_IN :
-                (pass.getEventCategory() != null ? pass.getEventCategory().getActivationMode() : com.app.eventmanagmentsystem.model.enums.ActivationMode.SELF_SERVICE);
+        var actMode = noQr ? com.app.eventmanagmentsystem.model.enums.ActivationMode.NO_QR_WALK_IN
+                : (pass.getEventCategory() != null ? pass.getEventCategory().getActivationMode()
+                        : com.app.eventmanagmentsystem.model.enums.ActivationMode.SELF_SERVICE);
 
         // Standard QR data payload pointing to pass activation / inspection
         String qrData = qrReq ? pass.getPassNumber() : null;
@@ -337,7 +350,8 @@ public class BulkPassService {
         if (category.equalsIgnoreCase(p.getCategory())) {
             return true;
         }
-        if (p.getPassCategory() != null && (category.equalsIgnoreCase(p.getPassCategory().getCode()) || category.equalsIgnoreCase(p.getPassCategory().getName()))) {
+        if (p.getPassCategory() != null && (category.equalsIgnoreCase(p.getPassCategory().getCode())
+                || category.equalsIgnoreCase(p.getPassCategory().getName()))) {
             return true;
         }
         if (p.getEventCategory() != null && p.getEventCategory().getCategory() != null) {
@@ -349,8 +363,12 @@ public class BulkPassService {
         if ("VIP".equalsIgnoreCase(category)) {
             if ((p.getCategory() != null && p.getCategory().toUpperCase().contains("VIP"))
                     || (p.getPassNumber() != null && p.getPassNumber().toUpperCase().contains("VIP"))
-                    || (p.getEventCategory() != null && p.getEventCategory().getCategory() != null && p.getEventCategory().getCategory().getName() != null && p.getEventCategory().getCategory().getName().toUpperCase().contains("VIP"))
-                    || (p.getEventCategory() != null && p.getEventCategory().getCategory() != null && p.getEventCategory().getCategory().getCode() != null && p.getEventCategory().getCategory().getCode().toUpperCase().contains("VIP"))) {
+                    || (p.getEventCategory() != null && p.getEventCategory().getCategory() != null
+                            && p.getEventCategory().getCategory().getName() != null
+                            && p.getEventCategory().getCategory().getName().toUpperCase().contains("VIP"))
+                    || (p.getEventCategory() != null && p.getEventCategory().getCategory() != null
+                            && p.getEventCategory().getCategory().getCode() != null
+                            && p.getEventCategory().getCategory().getCode().toUpperCase().contains("VIP"))) {
                 return true;
             }
         }
@@ -365,12 +383,17 @@ public class BulkPassService {
                 || (pass.getPassCategory() != null && "VIP".equalsIgnoreCase(pass.getPassCategory().getCode()))
                 || (pass.getCategory() != null && pass.getCategory().toUpperCase().contains("VIP"))
                 || (pass.getPassNumber() != null && pass.getPassNumber().toUpperCase().contains("VIP"))
-                || (pass.getEventCategory() != null && pass.getEventCategory().getCategory() != null && pass.getEventCategory().getCategory().getName() != null && pass.getEventCategory().getCategory().getName().toUpperCase().contains("VIP"))
-                || (pass.getEventCategory() != null && pass.getEventCategory().getCategory() != null && pass.getEventCategory().getCategory().getCode() != null && pass.getEventCategory().getCategory().getCode().toUpperCase().contains("VIP"))) {
+                || (pass.getEventCategory() != null && pass.getEventCategory().getCategory() != null
+                        && pass.getEventCategory().getCategory().getName() != null
+                        && pass.getEventCategory().getCategory().getName().toUpperCase().contains("VIP"))
+                || (pass.getEventCategory() != null && pass.getEventCategory().getCategory() != null
+                        && pass.getEventCategory().getCategory().getCode() != null
+                        && pass.getEventCategory().getCategory().getCode().toUpperCase().contains("VIP"))) {
             return true;
         }
         if (pass.getEventCategory() != null) {
-            if (pass.getEventCategory().getActivationMode() == com.app.eventmanagmentsystem.model.enums.ActivationMode.NO_QR_WALK_IN
+            if (pass.getEventCategory()
+                    .getActivationMode() == com.app.eventmanagmentsystem.model.enums.ActivationMode.NO_QR_WALK_IN
                     || !pass.getEventCategory().isQrRequired()) {
                 return true;
             }
@@ -395,7 +418,7 @@ public class BulkPassService {
 
             // Row 0: Headers
             Row headerRow = sheet.createRow(0);
-            String[] columns = {"Full Name", "Email", "Mobile Number", "Organization", "Designation"};
+            String[] columns = { "Full Name", "Email", "Mobile Number", "Organization", "Designation" };
             for (int i = 0; i < columns.length; i++) {
                 Cell cell = headerRow.createCell(i);
                 cell.setCellValue(columns[i]);
@@ -404,9 +427,10 @@ public class BulkPassService {
 
             // Sample Data Rows
             String[][] sampleData = {
-                    {"Rahul Sharma", "rahul.sharma@example.com", "9876543210", "Acme Tech Pvt Ltd", "Senior Engineer"},
-                    {"Priya Verma", "priya.verma@example.com", "9876543211", "Global Cloud Corp", "Product Manager"},
-                    {"Amit Singh", "amit.singh@example.com", "9876543212", "Innovate Design", "UI/UX Designer"}
+                    { "Rahul Sharma", "rahul.sharma@example.com", "9876543210", "Acme Tech Pvt Ltd",
+                            "Senior Engineer" },
+                    { "Priya Verma", "priya.verma@example.com", "9876543211", "Global Cloud Corp", "Product Manager" },
+                    { "Amit Singh", "amit.singh@example.com", "9876543212", "Innovate Design", "UI/UX Designer" }
             };
 
             CellStyle dataStyle = workbook.createCellStyle();
@@ -468,7 +492,8 @@ public class BulkPassService {
         }
 
         String filename = file.getOriginalFilename();
-        if (filename == null || (!filename.toLowerCase().endsWith(".xlsx") && !filename.toLowerCase().endsWith(".xls"))) {
+        if (filename == null
+                || (!filename.toLowerCase().endsWith(".xlsx") && !filename.toLowerCase().endsWith(".xls"))) {
             throw new InvalidRequestException("Unsupported file type. Please upload an Excel file (.xlsx or .xls).");
         }
 
@@ -477,8 +502,8 @@ public class BulkPassService {
         if (parsedRows.isEmpty()) {
             throw new InvalidRequestException("Uploaded spreadsheet is empty. Please provide attendee data rows.");
         }
-        if (parsedRows.size() > 500) {
-            throw new InvalidRequestException("Maximum batch size is 500 attendees per bulk activation.");
+        if (parsedRows.size() > 50) {
+            throw new InvalidRequestException("Maximum batch size is 50 attendees per bulk activation.");
         }
 
         // 2. Fetch target passes according to selectionMode
@@ -492,7 +517,11 @@ public class BulkPassService {
             if (fromSequence > toSequence) {
                 throw new InvalidRequestException("fromSequence cannot be greater than toSequence.");
             }
-            targetPasses = passRepository.findByEventIdAndSequenceNumberBetweenOrderBySequenceNumberAsc(eventId, fromSequence, toSequence);
+            if ((toSequence - fromSequence + 1) > 50) {
+                throw new InvalidRequestException("Maximum sequence range is 50 passes per bulk activation.");
+            }
+            targetPasses = passRepository.findByEventIdAndSequenceNumberBetweenOrderBySequenceNumberAsc(eventId,
+                    fromSequence, toSequence);
             if (category != null && !category.isBlank() && !"ALL".equalsIgnoreCase(category)) {
                 targetPasses = targetPasses.stream()
                         .filter(p -> matchesCategory(p, category))
@@ -502,6 +531,9 @@ public class BulkPassService {
             if (selectedPassIds == null || selectedPassIds.isEmpty()) {
                 throw new InvalidRequestException("selectedPassIds cannot be empty for INDIVIDUAL selection.");
             }
+            if (selectedPassIds.size() > 50) {
+                throw new InvalidRequestException("Maximum selection is 50 passes per bulk activation.");
+            }
             targetPasses = passRepository.findByEventIdAndIdIn(eventId, selectedPassIds);
             targetPasses.sort(Comparator.comparing(p -> p.getSequenceNumber() != null ? p.getSequenceNumber() : 0L));
             if (category != null && !category.isBlank() && !"ALL".equalsIgnoreCase(category)) {
@@ -510,7 +542,8 @@ public class BulkPassService {
                         .collect(Collectors.toList());
             }
         } else { // AUTO mode: grab earliest unactivated passes or sequential passes
-            List<EventPass> unactivated = passRepository.findByEventIdAndStatusOrderBySequenceNumberAsc(eventId, PassStatus.NOT_ACTIVATED);
+            List<EventPass> unactivated = passRepository.findByEventIdAndStatusOrderBySequenceNumberAsc(eventId,
+                    PassStatus.NOT_ACTIVATED);
             if (category != null && !category.isBlank() && !"ALL".equalsIgnoreCase(category)) {
                 unactivated = unactivated.stream()
                         .filter(p -> matchesCategory(p, category))
@@ -580,12 +613,14 @@ public class BulkPassService {
                             conflictRevokedCount++;
                         } else if (pass.getStatus() == PassStatus.ACTIVATED) {
                             resultStatus = "CONFLICT_ALREADY_ACTIVATED";
-                            String existingHolder = pass.getAttendee() != null ? pass.getAttendee().getFullName() : "another attendee";
+                            String existingHolder = pass.getAttendee() != null ? pass.getAttendee().getFullName()
+                                    : "another attendee";
                             conflictReason = "Pass is already activated for " + existingHolder + ".";
                             conflictActivatedCount++;
                         } else if (attendeeRepository.existsByEventIdAndNormalizedMobileNumber(eventId, normMobile)) {
                             resultStatus = "CONFLICT_ATTENDEE_EXISTS";
-                            conflictReason = "Attendee with mobile number " + attendeeRow.mobileNumber + " is already registered for this event.";
+                            conflictReason = "Attendee with mobile number " + attendeeRow.mobileNumber
+                                    + " is already registered for this event.";
                             conflictAttendeeExistsCount++;
                         } else {
                             resultStatus = "ELIGIBLE";
@@ -601,7 +636,8 @@ public class BulkPassService {
                     .passNumber(pass != null ? pass.getPassNumber() : null)
                     .sequenceNumber(pass != null ? pass.getSequenceNumber() : null)
                     .currentPassStatus(pass != null ? pass.getStatus() : null)
-                    .existingAttendeeName(pass != null && pass.getAttendee() != null ? pass.getAttendee().getFullName() : null)
+                    .existingAttendeeName(
+                            pass != null && pass.getAttendee() != null ? pass.getAttendee().getFullName() : null)
                     .attendeeFullName(attendeeRow != null ? attendeeRow.fullName : null)
                     .attendeeEmail(attendeeRow != null ? attendeeRow.email : null)
                     .attendeeMobileNumber(attendeeRow != null ? attendeeRow.mobileNumber : null)
@@ -621,7 +657,8 @@ public class BulkPassService {
         String rejectionReason = null;
         if (!canConfirm) {
             if (countMismatch) {
-                rejectionReason = String.format("Count mismatch: %d attendees uploaded but %d passes selected in series.",
+                rejectionReason = String.format(
+                        "Count mismatch: %d attendees uploaded but %d passes selected in series.",
                         parsedRows.size(), targetPasses.size());
             } else if (conflictActivatedCount > 0) {
                 rejectionReason = conflictActivatedCount + " pass(es) in the selected series are already activated.";
@@ -680,23 +717,30 @@ public class BulkPassService {
         if (assignments == null || assignments.isEmpty()) {
             throw new InvalidRequestException("Assignments list cannot be empty.");
         }
+        if (assignments.size() > 50) {
+            throw new InvalidRequestException("Maximum batch size is 50 passes per bulk activation.");
+        }
 
         // Check for duplicate mobile numbers within the request batch
         Set<String> mobilesInBatch = new HashSet<>();
         for (BulkActivationAssignmentDto a : assignments) {
             if (a.getAttendeeMobileNumber() == null || !PhoneNumberUtil.isValid(a.getAttendeeMobileNumber())) {
-                throw new InvalidRequestException("Valid mobile number is required for attendee " + a.getAttendeeFullName());
+                throw new InvalidRequestException(
+                        "Valid mobile number is required for attendee " + a.getAttendeeFullName());
             }
             String norm = PhoneNumberUtil.normalize(a.getAttendeeMobileNumber());
             if (!mobilesInBatch.add(norm)) {
-                throw new DuplicateResourceException("Duplicate mobile number in activation batch: " + a.getAttendeeMobileNumber());
+                throw new DuplicateResourceException(
+                        "Duplicate mobile number in activation batch: " + a.getAttendeeMobileNumber());
             }
         }
 
         // Collect pass IDs to lock
-        List<UUID> passIds = assignments.stream().map(BulkActivationAssignmentDto::getPassId).collect(Collectors.toList());
+        List<UUID> passIds = assignments.stream().map(BulkActivationAssignmentDto::getPassId)
+                .collect(Collectors.toList());
 
-        // Pessimistic Write Lock on all target passes to prevent concurrent state changes
+        // Pessimistic Write Lock on all target passes to prevent concurrent state
+        // changes
         List<EventPass> lockedPasses = passRepository.findAllByIdForUpdate(passIds);
         Map<UUID, EventPass> passMap = lockedPasses.stream().collect(Collectors.toMap(EventPass::getId, p -> p));
 
@@ -722,13 +766,15 @@ public class BulkPassService {
 
             String normMobile = PhoneNumberUtil.normalize(a.getAttendeeMobileNumber());
             if (attendeeRepository.existsByEventIdAndNormalizedMobileNumber(event.getId(), normMobile)) {
-                throw new DuplicateResourceException("This mobile number is already registered for this event. Please use the registered attendee's existing pass or contact the event organizer.");
+                throw new DuplicateResourceException(
+                        "This mobile number is already registered for this event. Please use the registered attendee's existing pass or contact the event organizer.");
             }
         }
 
         // Apply all activations transactionally
         List<String> activatedPassNumbers = new ArrayList<>(assignments.size());
         int emailsQueued = 0;
+        int whatsAppQueued = 0;
 
         for (BulkActivationAssignmentDto a : assignments) {
             EventPass pass = passMap.get(a.getPassId());
@@ -747,17 +793,29 @@ public class BulkPassService {
             pass.setAttendee(savedAttendee);
             pass.setStatus(PassStatus.ACTIVATED);
             pass.setActivatedAt(now);
-            passRepository.save(pass);
+            EventPass savedPass = passRepository.save(pass);
 
             // Enqueue transactional outbox email
-            enqueueActivationEmail(pass, savedAttendee);
-            emailsQueued++;
+            if (enqueueActivationEmail(savedPass, savedAttendee)) {
+                emailsQueued++;
+            }
 
-            activatedPassNumbers.add(pass.getPassNumber());
+            // Enqueue WhatsApp pass activation confirmation (same transaction, independent
+            // of email)
+            try {
+                if (whatsAppNotificationService.enqueuePassActivation(savedPass, savedAttendee)) {
+                    whatsAppQueued++;
+                }
+            } catch (Exception e) {
+                log.error("Failed to enqueue WhatsApp pass activation notification for pass {}: {}", savedPass.getId(),
+                        e.getMessage());
+            }
+
+            activatedPassNumbers.add(savedPass.getPassNumber());
         }
 
-        String batchReference = request.getBatchId() != null ? request.getBatchId() :
-                "BATCH-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
+        String batchReference = request.getBatchId() != null ? request.getBatchId()
+                : "BATCH-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
 
         auditLogService.log("PASS_BULK_ACTIVATE", "EventPass", batchReference,
                 event.getId().toString(), AuditOutcome.SUCCESS, null,
@@ -769,12 +827,13 @@ public class BulkPassService {
                 .eventName(event.getName())
                 .activatedCount(assignments.size())
                 .emailsQueued(emailsQueued)
+                .whatsAppQueued(whatsAppQueued)
                 .completedAt(now)
                 .activatedPassNumbers(activatedPassNumbers)
                 .build();
     }
 
-    private void enqueueActivationEmail(EventPass pass, Attendee attendee) {
+    private boolean enqueueActivationEmail(EventPass pass, Attendee attendee) {
         try {
             EmailOutbox outbox = new EmailOutbox();
             outbox.setRecipientEmail(attendee.getEmail());
@@ -783,11 +842,22 @@ public class BulkPassService {
             outbox.setReferenceId(pass.getId().toString());
             outbox.setStatus(EmailOutboxStatus.PENDING);
             outbox.setMaxAttempts(5);
-            outbox.setPayload("{\"passNumber\":\"" + pass.getPassNumber() + "\",\"eventId\":\""
-                    + pass.getEvent().getId() + "\"}");
+            String catName = pass.getPassCategory() != null ? pass.getPassCategory().getName()
+                    : (pass.getCategory() != null ? pass.getCategory() : "STUDENT");
+            String safeEventName = pass.getEvent() != null && pass.getEvent().getName() != null
+                    ? pass.getEvent().getName().replace("\"", "\\\"")
+                    : "";
+            String safeAttendeeName = attendee.getFullName() != null
+                    ? attendee.getFullName().replace("\"", "\\\"")
+                    : "";
+            outbox.setPayload(String.format(
+                    "{\"passNumber\":\"%s\",\"category\":\"%s\",\"eventId\":\"%s\",\"eventName\":\"%s\",\"attendeeName\":\"%s\"}",
+                    pass.getPassNumber(), catName, pass.getEvent().getId(), safeEventName, safeAttendeeName));
             emailOutboxRepository.save(outbox);
+            return true;
         } catch (Exception e) {
             log.error("Failed to enqueue activation email for pass {}: {}", pass.getId(), e.getMessage());
+            return false;
         }
     }
 
@@ -809,11 +879,16 @@ public class BulkPassService {
             Map<String, Integer> colMap = new HashMap<>();
             for (Cell cell : headerRow) {
                 String val = getCellStringValue(cell).toLowerCase().replaceAll("[^a-z]", "");
-                if (val.contains("name")) colMap.put("name", cell.getColumnIndex());
-                else if (val.contains("email") || val.contains("mail")) colMap.put("email", cell.getColumnIndex());
-                else if (val.contains("mobile") || val.contains("phone") || val.contains("contact")) colMap.put("mobile", cell.getColumnIndex());
-                else if (val.contains("org") || val.contains("company")) colMap.put("org", cell.getColumnIndex());
-                else if (val.contains("desig") || val.contains("role") || val.contains("title")) colMap.put("desig", cell.getColumnIndex());
+                if (val.contains("name"))
+                    colMap.put("name", cell.getColumnIndex());
+                else if (val.contains("email") || val.contains("mail"))
+                    colMap.put("email", cell.getColumnIndex());
+                else if (val.contains("mobile") || val.contains("phone") || val.contains("contact"))
+                    colMap.put("mobile", cell.getColumnIndex());
+                else if (val.contains("org") || val.contains("company"))
+                    colMap.put("org", cell.getColumnIndex());
+                else if (val.contains("desig") || val.contains("role") || val.contains("title"))
+                    colMap.put("desig", cell.getColumnIndex());
             }
 
             int nameCol = colMap.getOrDefault("name", 0);
@@ -825,7 +900,8 @@ public class BulkPassService {
             int lastRow = sheet.getLastRowNum();
             for (int r = headerRowIndex + 1; r <= lastRow; r++) {
                 Row row = sheet.getRow(r);
-                if (row == null) continue;
+                if (row == null)
+                    continue;
 
                 String name = getCellStringValue(row.getCell(nameCol));
                 String email = getCellStringValue(row.getCell(emailCol));
@@ -842,13 +918,15 @@ public class BulkPassService {
             }
         } catch (Exception e) {
             log.error("Failed to read Excel workbook: {}", e.getMessage(), e);
-            throw new InvalidRequestException("Failed to read Excel file. Please ensure it is a valid .xlsx or .xls file.");
+            throw new InvalidRequestException(
+                    "Failed to read Excel file. Please ensure it is a valid .xlsx or .xls file.");
         }
         return rows;
     }
 
     private String getCellStringValue(Cell cell) {
-        if (cell == null) return "";
+        if (cell == null)
+            return "";
         CellType type = cell.getCellType();
         if (type == CellType.FORMULA) {
             type = cell.getCachedFormulaResultType();
@@ -878,7 +956,8 @@ public class BulkPassService {
         final String organization;
         final String designation;
 
-        ParsedRow(int rowNumber, String fullName, String email, String mobileNumber, String organization, String designation) {
+        ParsedRow(int rowNumber, String fullName, String email, String mobileNumber, String organization,
+                String designation) {
             this.rowNumber = rowNumber;
             this.fullName = fullName;
             this.email = email;
@@ -888,4 +967,3 @@ public class BulkPassService {
         }
     }
 }
-

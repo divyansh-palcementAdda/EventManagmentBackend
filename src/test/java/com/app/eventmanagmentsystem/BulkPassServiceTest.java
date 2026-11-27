@@ -56,6 +56,15 @@ class BulkPassServiceTest {
     private EmailOutboxRepository emailOutboxRepository;
 
     @Autowired
+    private com.app.eventmanagmentsystem.repository.WhatsAppOutboxRepository whatsAppOutboxRepository;
+
+    @Autowired
+    private com.app.eventmanagmentsystem.repository.WhatsAppNotificationSettingsRepository whatsAppSettingsRepository;
+
+    @Autowired
+    private com.app.eventmanagmentsystem.service.impl.WhatsAppSettingsService whatsAppSettingsService;
+
+    @Autowired
     private BulkPassService bulkPassService;
 
     private Event testEvent;
@@ -339,5 +348,99 @@ class BulkPassServiceTest {
         EventPass p2 = eventPassRepository.findById(testPasses.get(1).getId()).orElseThrow();
         assertThat(p2.getStatus()).isEqualTo(PassStatus.NOT_ACTIVATED);
         assertThat(p2.getAttendee()).isNull();
+    }
+
+    @Test
+    @WithMockUser(authorities = {"PASS_VIEW"})
+    @DisplayName("Scenario H: Preview rejects batches exceeding 50 attendees")
+    void testPreviewRejectsOver50Attendees() throws Exception {
+        List<String[]> rows = new ArrayList<>();
+        for (int i = 1; i <= 51; i++) {
+            rows.add(new String[]{"User " + i, "user" + i + "@example.com", "98765432" + (10 + (i % 80)), "Org", "Role"});
+        }
+        byte[] excelBytes = createTestExcel(rows);
+        MockMultipartFile file = new MockMultipartFile("file", "attendees.xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", excelBytes);
+
+        assertThatThrownBy(() -> bulkPassService.previewBulkActivation(
+                testEvent.getId(), file, "AUTO", null, null, null, null))
+                .isInstanceOf(InvalidRequestException.class)
+                .hasMessageContaining("Maximum batch size is 50 attendees");
+    }
+
+    @Test
+    @WithMockUser(authorities = {"PASS_VIEW"})
+    @DisplayName("Scenario I: Preview rejects range exceeding 50 passes")
+    void testPreviewRejectsRangeOver50() throws Exception {
+        List<String[]> rows = new ArrayList<>();
+        rows.add(new String[]{"User 1", "user1@example.com", "9876543210", "Org", "Role"});
+        byte[] excelBytes = createTestExcel(rows);
+        MockMultipartFile file = new MockMultipartFile("file", "attendees.xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", excelBytes);
+
+        assertThatThrownBy(() -> bulkPassService.previewBulkActivation(
+                testEvent.getId(), file, "RANGE", null, 1L, 52L, null))
+                .isInstanceOf(InvalidRequestException.class)
+                .hasMessageContaining("Maximum sequence range is 50 passes");
+    }
+
+    @Test
+    @WithMockUser(authorities = {"PASS_ACTIVATE"})
+    @DisplayName("Scenario J: Confirm rejects assignments exceeding 50 passes")
+    void testConfirmRejectsOver50Assignments() {
+        List<BulkActivationAssignmentDto> assignments = new ArrayList<>();
+        for (int i = 1; i <= 51; i++) {
+            assignments.add(BulkActivationAssignmentDto.builder()
+                    .passId(UUID.randomUUID())
+                    .attendeeFullName("User " + i)
+                    .attendeeEmail("user" + i + "@example.com")
+                    .attendeeMobileNumber("98765432" + (10 + (i % 80)))
+                    .build());
+        }
+
+        BulkActivationConfirmRequest request = BulkActivationConfirmRequest.builder()
+                .eventId(testEvent.getId())
+                .assignments(assignments)
+                .build();
+
+        assertThatThrownBy(() -> bulkPassService.confirmBulkActivation(request))
+                .isInstanceOf(InvalidRequestException.class)
+                .hasMessageContaining("Maximum batch size is 50 passes");
+    }
+
+    @Test
+    @WithMockUser(authorities = {"PASS_ACTIVATE"})
+    @DisplayName("Scenario K: Confirm enqueues WhatsApp messages when WhatsApp integration is enabled")
+    void testConfirmEnqueuesWhatsAppWhenEnabled() {
+        // Enable WhatsApp integration & pass activation toggle
+        com.app.eventmanagmentsystem.model.WhatsAppNotificationSettings settings = whatsAppSettingsService.getOrCreateSettings();
+        settings.setIntegrationEnabled(true);
+        settings.setPassActivationNotificationEnabled(true);
+        whatsAppSettingsRepository.save(settings);
+
+        BulkActivationAssignmentDto a1 = BulkActivationAssignmentDto.builder()
+                .passId(testPasses.get(0).getId())
+                .attendeeFullName("WA Attendee")
+                .attendeeEmail("wa@example.com")
+                .attendeeMobileNumber("9876543210")
+                .build();
+
+        BulkActivationConfirmRequest request = BulkActivationConfirmRequest.builder()
+                .eventId(testEvent.getId())
+                .assignments(List.of(a1))
+                .build();
+
+        BulkActivationConfirmResponse response = bulkPassService.confirmBulkActivation(request);
+
+        assertThat(response.getActivatedCount()).isEqualTo(1);
+        assertThat(response.getEmailsQueued()).isEqualTo(1);
+        assertThat(response.getWhatsAppQueued()).isEqualTo(1);
+
+        // Verify outbox record
+        boolean exists = whatsAppOutboxRepository.existsByReferenceIdAndNotificationType(
+                testPasses.get(0).getId().toString(),
+                com.app.eventmanagmentsystem.model.enums.WhatsAppNotificationType.PASS_ACTIVATION
+        );
+        assertThat(exists).isTrue();
     }
 }

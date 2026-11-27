@@ -3,6 +3,7 @@ package com.app.eventmanagmentsystem.payload.pass;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotEmpty;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Size;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
@@ -24,6 +25,7 @@ public class BulkActivationConfirmRequest {
     private UUID eventId;
 
     @NotEmpty(message = "Assignments list cannot be empty")
+    @Size(max = 50, message = "Maximum 50 passes can be activated in a single batch")
     @Valid
     private List<BulkActivationAssignmentDto> assignments;
 }

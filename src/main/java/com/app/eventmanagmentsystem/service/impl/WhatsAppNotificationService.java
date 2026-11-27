@@ -31,18 +31,18 @@ public class WhatsAppNotificationService {
      * Checks master switch + pass activation toggle.
      */
     @Transactional
-    public void enqueuePassActivation(EventPass pass, Attendee attendee) {
+    public boolean enqueuePassActivation(EventPass pass, Attendee attendee) {
         WhatsAppNotificationSettings settings = settingsService.getOrCreateSettings();
         if (!settings.isIntegrationEnabled() || !settings.isPassActivationNotificationEnabled()) {
             log.debug("Pass activation WhatsApp notification skipped (Integration: {}, Toggle: {})",
                     settings.isIntegrationEnabled(), settings.isPassActivationNotificationEnabled());
-            return;
+            return false;
         }
 
         String mobile = attendee.getMobileNumber();
         if (mobile == null || mobile.isBlank()) {
             log.debug("Attendee {} has no mobile number for WhatsApp pass activation", attendee.getId());
-            return;
+            return false;
         }
 
         // Atomic deduplication: Check if an outbox record already exists for this pass
@@ -52,7 +52,7 @@ public class WhatsAppNotificationService {
         );
         if (alreadyQueued) {
             log.info("Pass activation WhatsApp notification already queued/sent for pass {} — skipping duplicate", pass.getId());
-            return;
+            return false;
         }
 
         try {
@@ -80,11 +80,14 @@ public class WhatsAppNotificationService {
             try {
                 outboxRepository.save(outbox);
                 log.info("Enqueued pass activation WhatsApp message for pass {} to {}", pass.getPassNumber(), mobile);
+                return true;
             } catch (org.springframework.dao.DataIntegrityViolationException e) {
                 log.info("Concurrent activation enqueue detected for pass {} — benign duplicate ignored", pass.getId());
+                return false;
             }
         } catch (Exception e) {
             log.error("Failed to enqueue pass activation WhatsApp notification for pass {}: {}", pass.getId(), e.getMessage());
+            return false;
         }
     }
 

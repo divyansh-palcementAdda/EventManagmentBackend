@@ -15,6 +15,7 @@ public class BulkActivationConfirmResponse {
     private final String eventName;
     private final int activatedCount;
     private final int emailsQueued;
+    private final int whatsAppQueued;
     private final Instant completedAt;
     private final List<String> activatedPassNumbers;
 }
