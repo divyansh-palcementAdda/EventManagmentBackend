@@ -6,6 +6,7 @@ import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
@@ -23,6 +24,7 @@ public class PassStatsResponse {
     private final long goodiesProvidedCount;
     private final long goodiesNotProvidedCount;
     private final Map<String, CategoryStats> categoryStats;
+    private final List<CategoryStats> categories;
 
     @Getter
     @Setter
@@ -30,10 +32,29 @@ public class PassStatsResponse {
     @NoArgsConstructor
     @AllArgsConstructor
     public static class CategoryStats {
+        private UUID categoryId;
+        private String categoryCode;
+        private String categoryName;
         private long total;
         private long activated;
         private long available;
         private long revoked;
+
+        public long getTotalPasses() {
+            return total;
+        }
+
+        public long getAvailablePasses() {
+            return available;
+        }
+
+        public long getActivatedPasses() {
+            return activated;
+        }
+
+        public long getRevokedPasses() {
+            return revoked;
+        }
     }
 }
 

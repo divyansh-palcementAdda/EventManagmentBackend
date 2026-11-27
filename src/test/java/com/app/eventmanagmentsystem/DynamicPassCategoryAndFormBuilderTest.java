@@ -374,4 +374,36 @@ class DynamicPassCategoryAndFormBuilderTest {
         assertThat(pass.getTokenHash()).isNull();
         assertThat(pass.getPassNumber()).startsWith(testEvent.getEventCode());
     }
+
+    @Test
+    @DisplayName("Verify findAvailableForEvent excludes already configured categories")
+    void testFindAvailableForEventExcludesConfigured() {
+        com.app.eventmanagmentsystem.model.PassCategory cat = passCategoryRepository.findByCode("GUEST_TEST")
+                .orElseGet(() -> {
+                    var pc = new com.app.eventmanagmentsystem.model.PassCategory();
+                    pc.setName("Guest Test");
+                    pc.setCode("GUEST_TEST");
+                    pc.setScope(CategoryScope.GLOBAL);
+                    pc.setActive(true);
+                    return passCategoryRepository.save(pc);
+                });
+
+        List<com.app.eventmanagmentsystem.model.PassCategory> beforeConfig =
+                passCategoryRepository.findAvailableForEvent(testEvent.getId());
+        boolean presentBefore = beforeConfig.stream().anyMatch(c -> c.getCode().equalsIgnoreCase("GUEST_TEST"));
+        assertThat(presentBefore).isTrue();
+
+        ConfigureEventCategoryRequest configReq = new ConfigureEventCategoryRequest();
+        configReq.setCategoryId(cat.getId());
+        configReq.setActivationMode(ActivationMode.SELF_SERVICE);
+        configReq.setQrRequired(true);
+        configReq.setIdentityPolicy(IdentityPolicy.COLLECT_IDENTITY);
+        configReq.setEnabled(true);
+        eventPassCategoryService.configureCategoryForEvent(testEvent.getId(), configReq);
+
+        List<com.app.eventmanagmentsystem.model.PassCategory> afterConfig =
+                passCategoryRepository.findAvailableForEvent(testEvent.getId());
+        boolean presentAfter = afterConfig.stream().anyMatch(c -> c.getCode().equalsIgnoreCase("GUEST_TEST"));
+        assertThat(presentAfter).isFalse();
+    }
 }

@@ -28,7 +28,7 @@ public class WhatsAppSettingsService {
 
     @Transactional
     public WhatsAppNotificationSettings getOrCreateSettings() {
-        return settingsRepository.findActiveSettings().orElseGet(() -> {
+        WhatsAppNotificationSettings settings = settingsRepository.findActiveSettings().orElseGet(() -> {
             WhatsAppNotificationSettings initial = WhatsAppNotificationSettings.builder()
                     .integrationEnabled(false)
                     .otpVerificationEnabled(false)
@@ -36,7 +36,7 @@ public class WhatsAppSettingsService {
                     .eventReminderEnabled(false)
                     .otpTemplateName("rcf")
                     .otpTemplateLanguage("en")
-                    .passActivationTemplateName("rcf_activation_pass")
+                    .passActivationTemplateName("rcf_activation_01")
                     .passActivationTemplateLanguage("en")
                     .eventReminderTemplateName("reminder_rcf")
                     .eventReminderTemplateLanguage("en")
@@ -45,6 +45,15 @@ public class WhatsAppSettingsService {
                     .build();
             return settingsRepository.save(initial);
         });
+
+        if ("rcf_activation_pass".equalsIgnoreCase(settings.getPassActivationTemplateName())) {
+            settings.setPassActivationTemplateName("rcf_activation_01");
+            settings.setUpdatedAt(Instant.now());
+            settings = settingsRepository.save(settings);
+            log.info("Auto-migrated pass activation template from legacy 'rcf_activation_pass' to 'rcf_activation_01'");
+        }
+
+        return settings;
     }
 
     @PreAuthorize("hasAuthority('WHATSAPP_CONFIG_VIEW')")

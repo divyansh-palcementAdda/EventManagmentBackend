@@ -92,6 +92,95 @@ public class BotsenseSerializationTest {
     }
 
     @Test
+    @DisplayName("Verify rcf_activation_01 serialization: IMAGE header parameter present and BODY parameter {{1}} for date")
+    void testRcfActivation01SerializationWithImageHeaderAndDateBodyParam() throws Exception {
+        BotsenseMessageRequest.Component header = BotsenseMessageRequest.Component.builder()
+                .type("header")
+                .parameters(List.of(
+                        BotsenseMessageRequest.Parameter.builder()
+                                .type("image")
+                                .image(BotsenseMessageRequest.MediaContent.builder()
+                                        .link("https://event.areyoureporting.com/api/v1/passes/550e8400-e29b-41d4-a716-446655440000/whatsapp-pass-image")
+                                        .build())
+                                .build()
+                ))
+                .build();
+
+        BotsenseMessageRequest.Component body = BotsenseMessageRequest.Component.builder()
+                .type("body")
+                .parameters(List.of(
+                        BotsenseMessageRequest.Parameter.builder()
+                                .type("text")
+                                .text("14th – 16th November, 2026")
+                                .build()
+                ))
+                .build();
+
+        BotsenseMessageRequest request = BotsenseMessageRequest.builder()
+                .to("+919039035431")
+                .fromNumberId("f401f874-6837-4091-b6a9-76d5c8031b21")
+                .type("template")
+                .template(BotsenseMessageRequest.TemplateContent.builder()
+                        .name("rcf_activation_01")
+                        .language("en")
+                        .components(List.of(header, body))
+                        .build())
+                .build();
+
+        ObjectMapper mapper = botsenseApiClient.getObjectMapper();
+        String json = mapper.writeValueAsString(request);
+
+        JsonNode root = mapper.readTree(json);
+        JsonNode templateNode = root.get("template");
+        assertThat(templateNode).isNotNull();
+        assertThat(templateNode.get("name").asText()).isEqualTo("rcf_activation_01");
+        assertThat(templateNode.get("language").asText()).isEqualTo("en");
+
+        JsonNode componentsNode = templateNode.get("components");
+        assertThat(componentsNode).isNotNull();
+        assertThat(componentsNode.size()).isEqualTo(2);
+
+        JsonNode headerNode = componentsNode.get(0);
+        assertThat(headerNode.get("type").asText()).isEqualTo("header");
+        JsonNode headerParams = headerNode.get("parameters");
+        assertThat(headerParams.size()).isEqualTo(1);
+        assertThat(headerParams.get(0).get("type").asText()).isEqualTo("image");
+        assertThat(headerParams.get(0).get("image").get("link").asText())
+                .isEqualTo("https://event.areyoureporting.com/api/v1/passes/550e8400-e29b-41d4-a716-446655440000/whatsapp-pass-image");
+
+        JsonNode bodyNode = componentsNode.get(1);
+        assertThat(bodyNode.get("type").asText()).isEqualTo("body");
+        JsonNode bodyParams = bodyNode.get("parameters");
+        assertThat(bodyParams.size()).isEqualTo(1);
+        assertThat(bodyParams.get(0).get("type").asText()).isEqualTo("text");
+        assertThat(bodyParams.get(0).get("text").asText()).isEqualTo("14th – 16th November, 2026");
+    }
+
+    @Test
+    @DisplayName("Verify PassDateFormatter formats single day, consecutive days, non-consecutive days, and fallback cleanly")
+    void testPassDateFormatter() {
+        java.time.LocalDate d1 = java.time.LocalDate.of(2026, 11, 14);
+        java.time.LocalDate d2 = java.time.LocalDate.of(2026, 11, 15);
+        java.time.LocalDate d3 = java.time.LocalDate.of(2026, 11, 16);
+
+        // Single day
+        assertThat(com.app.eventmanagmentsystem.util.PassDateFormatter.formatDates(List.of(d1)))
+                .isEqualTo("14th November, 2026");
+
+        // Consecutive 3 days
+        assertThat(com.app.eventmanagmentsystem.util.PassDateFormatter.formatDates(List.of(d1, d2, d3)))
+                .isEqualTo("14th – 16th November, 2026");
+
+        // Non-consecutive 2 days
+        assertThat(com.app.eventmanagmentsystem.util.PassDateFormatter.formatDates(List.of(d1, d3)))
+                .isEqualTo("14th & 16th November, 2026");
+
+        // Fallback
+        assertThat(com.app.eventmanagmentsystem.util.PassDateFormatter.formatEligibilityDate(null, null, null))
+                .isEqualTo("14th – 16th November, 2026");
+    }
+
+    @Test
     @DisplayName("Verify rcf_activation_pass serialization: IMAGE header parameter present, ZERO body parameters (preventing Meta 132000)")
     void testRcfActivationPassSerializationWithImageHeaderAndNoBodyParams() throws Exception {
         BotsenseMessageRequest.Component header = BotsenseMessageRequest.Component.builder()

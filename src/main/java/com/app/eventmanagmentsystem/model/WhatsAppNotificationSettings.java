@@ -51,7 +51,7 @@ public class WhatsAppNotificationSettings {
 
     @Column(name = "pass_activation_template_name", nullable = false, length = 100)
     @Builder.Default
-    private String passActivationTemplateName = "rcf_activation_pass";
+    private String passActivationTemplateName = "rcf_activation_01";
 
     @Column(name = "pass_activation_template_language", nullable = false, length = 10)
     @Builder.Default

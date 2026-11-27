@@ -35,7 +35,14 @@ public interface PassCategoryRepository extends JpaRepository<PassCategory, UUID
 
     List<PassCategory> findByEventIdOrderByDisplayOrderAsc(UUID eventId);
 
-    @Query("SELECT c FROM PassCategory c WHERE c.active = true AND (c.scope = 'GLOBAL' OR c.event.id = :eventId) AND NOT EXISTS (SELECT 1 FROM EventPassCategory epc WHERE epc.category.id = c.id AND epc.event.id = :eventId) ORDER BY c.displayOrder ASC")
+    @Query("SELECT c FROM PassCategory c WHERE c.active = true " +
+           "AND (c.scope = com.app.eventmanagmentsystem.model.enums.CategoryScope.GLOBAL OR c.event.id = :eventId) " +
+           "AND NOT EXISTS (" +
+               "SELECT 1 FROM EventPassCategory epc " +
+               "WHERE (epc.category = c OR epc.category.id = c.id OR LOWER(epc.category.code) = LOWER(c.code)) " +
+               "AND epc.event.id = :eventId" +
+           ") " +
+           "ORDER BY c.displayOrder ASC")
     List<PassCategory> findAvailableForEvent(@Param("eventId") UUID eventId);
 
     @Query("SELECT COUNT(p) FROM EventPass p WHERE p.passCategory.id = :categoryId")

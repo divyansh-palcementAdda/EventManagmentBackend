@@ -205,15 +205,18 @@ public class WhatsAppIntegrationTest {
 
         List<BotsenseMessageRequest.Component> sentComponents = captor.getValue();
         assertThat(sentComponents).isNotNull();
-        assertThat(sentComponents).hasSize(1);
+        assertThat(sentComponents).hasSize(2);
         assertThat(sentComponents.get(0).getType()).isEqualTo("header");
         assertThat(sentComponents.get(0).getParameters().get(0).getType()).isEqualTo("image");
         assertThat(sentComponents.get(0).getParameters().get(0).getImage().getLink())
                 .isEqualTo("https://event.areyoureporting.com/api/v1/passes/" + testPass.getId() + "/whatsapp-pass-image");
         assertThat(sentComponents.get(0).getParameters().get(0).getImage().getId()).isNull();
 
-        // Verify NO body components exist
-        assertThat(sentComponents.stream().noneMatch(c -> "body".equalsIgnoreCase(c.getType()))).isTrue();
+        // Verify body component exists for {{1}} date parameter in rcf_activation_01
+        assertThat(sentComponents.get(1).getType()).isEqualTo("body");
+        assertThat(sentComponents.get(1).getParameters()).hasSize(1);
+        assertThat(sentComponents.get(1).getParameters().get(0).getType()).isEqualTo("text");
+        assertThat(sentComponents.get(1).getParameters().get(0).getText()).isNotBlank();
 
         WhatsAppOutbox processed = outboxRepository.findById(item.getId()).orElseThrow();
         assertThat(processed.getStatus()).isEqualTo(WhatsAppOutboxStatus.SENT);

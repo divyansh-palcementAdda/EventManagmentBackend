@@ -8,6 +8,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -27,6 +28,7 @@ import org.apache.poi.ss.usermodel.Sheet;
 import org.apache.poi.ss.usermodel.Workbook;
 import org.apache.poi.ss.usermodel.WorkbookFactory;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
+import org.springframework.data.jpa.domain.Specification;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -40,11 +42,12 @@ import com.app.eventmanagmentsystem.model.EmailOutbox;
 import com.app.eventmanagmentsystem.model.Event;
 import com.app.eventmanagmentsystem.model.EventDay;
 import com.app.eventmanagmentsystem.model.EventPass;
+import com.app.eventmanagmentsystem.model.EventPassCategory;
+import com.app.eventmanagmentsystem.model.PassCategory;
 import com.app.eventmanagmentsystem.model.enums.AuditOutcome;
 import com.app.eventmanagmentsystem.model.enums.EmailOutboxStatus;
 import com.app.eventmanagmentsystem.model.enums.EventStatus;
 import com.app.eventmanagmentsystem.model.enums.NotificationType;
-import com.app.eventmanagmentsystem.model.enums.PassCategory;
 import com.app.eventmanagmentsystem.model.enums.PassStatus;
 import com.app.eventmanagmentsystem.model.enums.RegistrationStatus;
 import com.app.eventmanagmentsystem.payload.event.EventDayResponse;
@@ -59,13 +62,12 @@ import com.app.eventmanagmentsystem.repository.AttendeeRepository;
 import com.app.eventmanagmentsystem.repository.CheckInRepository;
 import com.app.eventmanagmentsystem.repository.EmailOutboxRepository;
 import com.app.eventmanagmentsystem.repository.EventDayRepository;
+import com.app.eventmanagmentsystem.repository.EventPassCategoryRepository;
 import com.app.eventmanagmentsystem.repository.EventPassRepository;
 import com.app.eventmanagmentsystem.repository.EventRepository;
 import com.app.eventmanagmentsystem.repository.specification.PassSpecification;
 import com.app.eventmanagmentsystem.service.interfaces.AuditLogService;
 import com.app.eventmanagmentsystem.util.PhoneNumberUtil;
-
-import org.springframework.data.jpa.domain.Specification;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -85,6 +87,7 @@ public class BulkPassService {
     private final EventDayRepository eventDayRepository;
     private final AuditLogService auditLogService;
     private final WhatsAppNotificationService whatsAppNotificationService;
+    private final EventPassCategoryRepository eventPassCategoryRepository;
 
     @PreAuthorize("hasAuthority('PASS_VIEW')")
     @Transactional(readOnly = true)
@@ -190,21 +193,80 @@ public class BulkPassService {
             }
         }
 
-        List<Object[]> catGroups = passRepository.countByEventIdGroupByCategoryAndStatus(eventId);
-        Map<String, PassStatsResponse.CategoryStats> categoryStats = new HashMap<>();
+        Map<String, PassStatsResponse.CategoryStats> categoryStats = new LinkedHashMap<>();
+        if (eventPassCategoryRepository != null) {
+            List<EventPassCategory> eventCats = eventPassCategoryRepository.findByEventIdOrderByDisplayOrderAsc(eventId);
+            if (eventCats != null) {
+                for (EventPassCategory epc : eventCats) {
+                    PassCategory pc = epc.getCategory();
+                    String code = pc != null && pc.getCode() != null ? pc.getCode() : "OTHER";
+                    String name = pc != null && pc.getName() != null ? pc.getName() : code;
+                    UUID catId = pc != null ? pc.getId() : epc.getId();
+
+                    PassStatsResponse.CategoryStats cs = PassStatsResponse.CategoryStats.builder()
+                            .categoryId(catId)
+                            .categoryCode(code)
+                            .categoryName(name)
+                            .total(0)
+                            .available(0)
+                            .activated(0)
+                            .revoked(0)
+                            .build();
+
+                    categoryStats.put(code.toUpperCase(), cs);
+                    categoryStats.put(code, cs);
+                    categoryStats.put(name.toUpperCase(), cs);
+                    String cleanCode = code.replaceAll("[^A-Za-z0-9]", "").toUpperCase();
+                    if (!cleanCode.isEmpty()) {
+                        categoryStats.put(cleanCode, cs);
+                    }
+                    if (catId != null) {
+                        categoryStats.put(catId.toString(), cs);
+                    }
+                    if (epc.getId() != null) {
+                        categoryStats.put(epc.getId().toString(), cs);
+                    }
+                }
+            }
+        }
+
+        List<Object[]> catGroups = passRepository.countByEventIdGroupByCategoryDetailsAndStatus(eventId);
         if (catGroups != null) {
             for (Object[] row : catGroups) {
-                String cat = row[0] != null ? row[0].toString() : "OTHER";
-                PassStatus st = (PassStatus) row[1];
-                long count = ((Number) row[2]).longValue();
+                String catRaw = row[0] != null ? row[0].toString().trim() : null;
+                String pcCode = row[1] != null ? row[1].toString().trim() : null;
+                UUID pcId = (UUID) row[2];
+                UUID epcId = (UUID) row[3];
+                PassStatus st = (PassStatus) row[4];
+                long count = ((Number) row[5]).longValue();
 
-                PassStatsResponse.CategoryStats cs = categoryStats.computeIfAbsent(cat,
-                        k -> PassStatsResponse.CategoryStats.builder()
-                                .total(0)
-                                .available(0)
-                                .activated(0)
-                                .revoked(0)
-                                .build());
+                PassStatsResponse.CategoryStats cs = null;
+                if (epcId != null) cs = categoryStats.get(epcId.toString());
+                if (cs == null && pcId != null) cs = categoryStats.get(pcId.toString());
+                if (cs == null && pcCode != null) cs = categoryStats.get(pcCode.toUpperCase());
+                if (cs == null && catRaw != null) cs = categoryStats.get(catRaw.toUpperCase());
+                if (cs == null && catRaw != null) {
+                    String clean = catRaw.replaceAll("[^A-Za-z0-9]", "").toUpperCase();
+                    cs = categoryStats.get(clean);
+                }
+
+                if (cs == null) {
+                    String finalCode = pcCode != null ? pcCode : (catRaw != null ? catRaw : "OTHER");
+                    cs = PassStatsResponse.CategoryStats.builder()
+                            .categoryCode(finalCode)
+                            .categoryName(finalCode)
+                            .total(0)
+                            .available(0)
+                            .activated(0)
+                            .revoked(0)
+                            .build();
+                    categoryStats.put(finalCode.toUpperCase(), cs);
+                    String clean = finalCode.replaceAll("[^A-Za-z0-9]", "").toUpperCase();
+                    if (!clean.isEmpty()) {
+                        categoryStats.put(clean, cs);
+                    }
+                }
+
                 cs.setTotal(cs.getTotal() + count);
                 if (st == PassStatus.ACTIVATED) {
                     cs.setActivated(cs.getActivated() + count);
@@ -215,6 +277,10 @@ public class BulkPassService {
                 }
             }
         }
+
+        List<PassStatsResponse.CategoryStats> categoriesList = categoryStats.values().stream()
+                .distinct()
+                .collect(Collectors.toList());
 
         long goodiesProvided = checkInRepository.countGoodiesProvidedByEventId(eventId);
         long goodiesNotProvided = Math.max(0, checkedIn - goodiesProvided);
@@ -231,6 +297,7 @@ public class BulkPassService {
                 .goodiesProvidedCount(goodiesProvided)
                 .goodiesNotProvidedCount(goodiesNotProvided)
                 .categoryStats(categoryStats)
+                .categories(categoriesList)
                 .build();
     }
 
@@ -254,7 +321,7 @@ public class BulkPassService {
             Long fromSequence,
             Long toSequence,
             UUID dayId) {
-        return exportPasses(eventId, status, category != null ? category.name() : null, fromSequence, toSequence,
+        return exportPasses(eventId, status, category != null ? category.getName() : null, fromSequence, toSequence,
                 dayId);
     }
 

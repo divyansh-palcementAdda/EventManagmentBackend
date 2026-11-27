@@ -78,7 +78,8 @@ public class EventPassCategoryService {
             }
         }
 
-        if (eventPassCategoryRepository.existsByEventIdAndCategoryId(eventId, request.getCategoryId())) {
+        if (eventPassCategoryRepository.existsByEventIdAndCategoryId(eventId, request.getCategoryId())
+                || eventPassCategoryRepository.findByEventIdAndCategoryCode(eventId, category.getCode()).isPresent()) {
             throw new DuplicateResourceException("This category is already configured for this event.");
         }
 

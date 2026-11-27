@@ -35,6 +35,8 @@ public class WhatsAppOutboxProcessor {
     private final ObjectMapper objectMapper;
     private final PassImageService passImageService;
     private final com.app.eventmanagmentsystem.config.BotsenseProperties botsenseProperties;
+    private final com.app.eventmanagmentsystem.repository.EventPassRepository eventPassRepository;
+    private final com.app.eventmanagmentsystem.repository.EventDayRepository eventDayRepository;
 
     private static final int BATCH_SIZE = 15;
     private static final Duration LEASE_DURATION = Duration.ofMinutes(2);
@@ -456,7 +458,9 @@ public class WhatsAppOutboxProcessor {
         String to = item.getRecipientMobile();
 
         if (item.getNotificationType() == WhatsAppNotificationType.PASS_ACTIVATION) {
-            String template = settings.getPassActivationTemplateName();
+            String template = (item.getTemplateName() != null && !item.getTemplateName().isBlank())
+                    ? item.getTemplateName()
+                    : settings.getPassActivationTemplateName();
             String lang = settings.getPassActivationTemplateLanguage();
 
             UUID passUuid = parseUuidSafely(item.getReferenceId());
@@ -500,6 +504,30 @@ public class WhatsAppOutboxProcessor {
                 log.info("Using stable HTTPS link for pass activation image: {}", publicLink);
             }
 
+            // Determine pass eligibility date for variable {{1}}
+            String eligibilityDate = (String) payload.get("date");
+            if (eligibilityDate == null || eligibilityDate.isBlank()) {
+                eligibilityDate = (String) payload.get("eligibilityDate");
+            }
+            if (eligibilityDate == null || eligibilityDate.isBlank()) {
+                try {
+                    com.app.eventmanagmentsystem.model.EventPass passEntity = eventPassRepository.findByIdWithEventAndDays(passUuid).orElse(null);
+                    if (passEntity != null) {
+                        List<com.app.eventmanagmentsystem.model.EventDay> eventDays = null;
+                        if ((passEntity.getValidDays() == null || passEntity.getValidDays().isEmpty()) && passEntity.getEvent() != null) {
+                            eventDays = eventDayRepository.findByEventIdOrderByDayNumberAsc(passEntity.getEvent().getId());
+                        }
+                        eligibilityDate = com.app.eventmanagmentsystem.util.PassDateFormatter.formatEligibilityDate(
+                                passEntity.getValidDays(), passEntity.getEvent(), eventDays);
+                    }
+                } catch (Exception e) {
+                    log.warn("Could not determine pass eligibility date for pass [{}]: {}", passUuid, e.getMessage());
+                }
+            }
+            if (eligibilityDate == null || eligibilityDate.isBlank()) {
+                eligibilityDate = com.app.eventmanagmentsystem.util.PassDateFormatter.DEFAULT_RCF_DATE;
+            }
+
             // Construct header component with image parameter
             BotsenseMessageRequest.Component headerComponent = BotsenseMessageRequest.Component.builder()
                     .type("header")
@@ -511,10 +539,28 @@ public class WhatsAppOutboxProcessor {
                     ))
                     .build();
 
-            List<BotsenseMessageRequest.Component> components = List.of(headerComponent);
+            List<BotsenseMessageRequest.Component> components = new ArrayList<>();
+            components.add(headerComponent);
 
-            log.info("Dispatching WhatsApp template [{}] to {}: headerParams=1 (image.link={}), bodyParams=0",
-                    template, to, mediaContent.getLink() != null ? mediaContent.getLink() : mediaContent.getId());
+            // Legacy template 'rcf_activation_pass' had zero body parameters.
+            // Meta-approved template 'rcf_activation_01' (and all modern templates) requires 1 text body parameter for {{1}} (date).
+            boolean isLegacyZeroParamTemplate = "rcf_activation_pass".equalsIgnoreCase(template);
+            if (!isLegacyZeroParamTemplate) {
+                components.add(BotsenseMessageRequest.Component.builder()
+                        .type("body")
+                        .parameters(List.of(
+                                BotsenseMessageRequest.Parameter.builder()
+                                        .type("text")
+                                        .text(eligibilityDate)
+                                        .build()
+                        ))
+                        .build());
+            }
+
+            log.info("Dispatching WhatsApp template [{}] to {}: headerParams=1 (image.link={}), bodyParams={}{}",
+                    template, to, mediaContent.getLink() != null ? mediaContent.getLink() : mediaContent.getId(),
+                    isLegacyZeroParamTemplate ? 0 : 1,
+                    isLegacyZeroParamTemplate ? "" : " (date=" + eligibilityDate + ")");
             return botsenseApiClient.sendTemplateMessage(to, template, lang, components);
         } else if (item.getNotificationType() == WhatsAppNotificationType.EVENT_REMINDER) {
             String template = settings.getEventReminderTemplateName();

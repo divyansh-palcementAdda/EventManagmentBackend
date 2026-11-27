@@ -25,6 +25,7 @@ public class WhatsAppNotificationService {
     private final WhatsAppSettingsService settingsService;
     private final WhatsAppOutboxRepository outboxRepository;
     private final ObjectMapper objectMapper;
+    private final com.app.eventmanagmentsystem.repository.EventDayRepository eventDayRepository;
 
     /**
      * Enqueue a Pass Activation confirmation message.
@@ -56,6 +57,20 @@ public class WhatsAppNotificationService {
         }
 
         try {
+            java.util.Set<EventDay> validDays = null;
+            try {
+                validDays = pass.getValidDays();
+            } catch (Exception ignored) {}
+
+            List<EventDay> eventDays = null;
+            if ((validDays == null || validDays.isEmpty()) && pass.getEvent() != null) {
+                try {
+                    eventDays = eventDayRepository.findByEventIdOrderByDayNumberAsc(pass.getEvent().getId());
+                } catch (Exception ignored) {}
+            }
+            String eligibilityDate = com.app.eventmanagmentsystem.util.PassDateFormatter.formatEligibilityDate(
+                    validDays, pass.getEvent(), eventDays);
+
             Map<String, Object> payloadMap = new HashMap<>();
             payloadMap.put("passId", pass.getId().toString());
             payloadMap.put("passNumber", pass.getPassNumber());
@@ -64,6 +79,8 @@ public class WhatsAppNotificationService {
             payloadMap.put("eventName", pass.getEvent() != null ? pass.getEvent().getName() : "");
             payloadMap.put("venue", pass.getEvent() != null ? pass.getEvent().getVenue() : "");
             payloadMap.put("attendeeName", attendee.getFullName());
+            payloadMap.put("date", eligibilityDate);
+            payloadMap.put("eligibilityDate", eligibilityDate);
 
             WhatsAppOutbox outbox = WhatsAppOutbox.builder()
                     .recipientMobile(BotsenseApiClient.formatPhoneNumber(mobile))
