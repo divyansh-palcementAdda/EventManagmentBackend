@@ -627,27 +627,92 @@ public class PassImageService {
         return generateAndSaveWhatsAppPassImage(snapshot);
     }
 
+    private static final int WHATSAPP_TARGET_WIDTH = 1080;
+    private static final int WHATSAPP_TARGET_HEIGHT = 1350;
+    private volatile BufferedImage cachedWhatsAppTemplate;
+
+    public BufferedImage getNormalizedWhatsAppTemplate() {
+        BufferedImage cached = cachedWhatsAppTemplate;
+        if (cached != null) {
+            return cached;
+        }
+        synchronized (this) {
+            if (cachedWhatsAppTemplate != null) {
+                return cachedWhatsAppTemplate;
+            }
+            BufferedImage raw = null;
+            // Primary WhatsApp artwork: rcf whatsapp1.png (with QR, sequence strip, and attendee name strip)
+            try (InputStream in = getClass().getResourceAsStream("/passes/rcf whatsapp1.png")) {
+                if (in != null) {
+                    raw = ImageIO.read(in);
+                }
+            } catch (IOException e) {
+                log.warn("Failed reading /passes/rcf whatsapp1.png: {}", e.getMessage());
+            }
+
+            // Fallback to rcf wa.png if primary is unavailable
+            if (raw == null) {
+                try (InputStream in = getClass().getResourceAsStream("/passes/rcf wa.png")) {
+                    if (in != null) {
+                        raw = ImageIO.read(in);
+                    }
+                } catch (IOException e) {
+                    log.warn("Failed reading /passes/rcf wa.png: {}", e.getMessage());
+                }
+            }
+
+            if (raw == null) {
+                return null;
+            }
+
+            BufferedImage normalized = normalizeWhatsAppTemplate(raw);
+            cachedWhatsAppTemplate = normalized;
+            return normalized;
+        }
+    }
+
+    /**
+     * Progressively downscales oversized WhatsApp artwork (e.g. 6749x8437) to 1080x1350
+     * so generated pass images remain crisp, fast to render, and well below Meta's 5MB limit.
+     */
+    private BufferedImage normalizeWhatsAppTemplate(BufferedImage src) {
+        int srcW = src.getWidth();
+        int srcH = src.getHeight();
+        if (srcW <= WHATSAPP_TARGET_WIDTH && srcH <= WHATSAPP_TARGET_HEIGHT) {
+            return src;
+        }
+
+        double scale = Math.min((double) WHATSAPP_TARGET_WIDTH / srcW, (double) WHATSAPP_TARGET_HEIGHT / srcH);
+        int targetW = Math.max(1, (int) Math.round(srcW * scale));
+        int targetH = Math.max(1, (int) Math.round(srcH * scale));
+
+        BufferedImage current = src;
+        int w = srcW;
+        int h = srcH;
+
+        while (w > targetW || h > targetH) {
+            int nextW = Math.max(targetW, w / 2);
+            int nextH = Math.max(targetH, h / 2);
+            BufferedImage step = new BufferedImage(nextW, nextH, BufferedImage.TYPE_INT_ARGB);
+            Graphics2D g = step.createGraphics();
+            g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+            g.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
+            g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            g.drawImage(current, 0, 0, nextW, nextH, null);
+            g.dispose();
+            current = step;
+            w = nextW;
+            h = nextH;
+        }
+        return current;
+    }
+
     public byte[] generateAndSaveWhatsAppPassImage(PassImageSnapshot snapshot) {
         if (snapshot == null) {
             throw new IllegalArgumentException("Pass snapshot cannot be null");
         }
         try {
-            BufferedImage templateImg = null;
-            // Primary WhatsApp artwork: rcf whatsapp1.png (with QR, sequence strip, and attendee name strip)
-            try (InputStream in = getClass().getResourceAsStream("/passes/rcf whatsapp1.png")) {
-                if (in != null) {
-                    templateImg = ImageIO.read(in);
-                }
-            }
-
-            // Fallback to rcf wa.png if primary is unavailable
-            if (templateImg == null) {
-                try (InputStream in = getClass().getResourceAsStream("/passes/rcf wa.png")) {
-                    if (in != null) {
-                        templateImg = ImageIO.read(in);
-                    }
-                }
-            }
+            BufferedImage templateImg = getNormalizedWhatsAppTemplate();
 
             if (templateImg == null) {
                 log.warn("WhatsApp pass background template (/passes/rcf whatsapp1.png) not found on classpath, falling back to frontend pass image.");

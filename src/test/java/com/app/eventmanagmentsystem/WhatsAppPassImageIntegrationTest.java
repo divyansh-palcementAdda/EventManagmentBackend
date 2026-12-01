@@ -135,21 +135,32 @@ public class WhatsAppPassImageIntegrationTest {
         assertThat(img).isNotNull();
         double scaleX = (double) img.getWidth() / 1080.0;
         double scaleY = (double) img.getHeight() / 1350.0;
-        int boxX = (int) Math.round(625 * scaleX);
-        int boxY = (int) Math.round(598 * scaleY);
-        int boxW = (int) Math.round(273 * scaleX);
-        int boxH = (int) Math.round(272 * scaleY);
+        // Crop strictly inside the white rounded box so dark rounded-corner pixels do not interfere
+        int padX = (int) Math.round(10 * scaleX);
+        int padY = (int) Math.round(10 * scaleY);
+        int boxX = (int) Math.round(625 * scaleX) + padX;
+        int boxY = (int) Math.round(598 * scaleY) + padY;
+        int boxW = (int) Math.round(273 * scaleX) - (2 * padX);
+        int boxH = (int) Math.round(272 * scaleY) - (2 * padY);
 
         BufferedImage qrSub = img.getSubimage(boxX, boxY, boxW, boxH);
         Map<DecodeHintType, Object> hints = new EnumMap<>(DecodeHintType.class);
         hints.put(DecodeHintType.TRY_HARDER, Boolean.TRUE);
+        hints.put(DecodeHintType.POSSIBLE_FORMATS, List.of(com.google.zxing.BarcodeFormat.QR_CODE));
         Result result;
         try {
             BinaryBitmap bitmap = new BinaryBitmap(new HybridBinarizer(new BufferedImageLuminanceSource(qrSub)));
             result = new MultiFormatReader().decode(bitmap, hints);
         } catch (Exception e) {
-            BinaryBitmap globalBitmap = new BinaryBitmap(new GlobalHistogramBinarizer(new BufferedImageLuminanceSource(qrSub)));
-            result = new MultiFormatReader().decode(globalBitmap, hints);
+            try {
+                BinaryBitmap globalBitmap = new BinaryBitmap(new GlobalHistogramBinarizer(new BufferedImageLuminanceSource(qrSub)));
+                result = new MultiFormatReader().decode(globalBitmap, hints);
+            } catch (Exception e2) {
+                Map<DecodeHintType, Object> pureHints = new EnumMap<>(hints);
+                pureHints.put(DecodeHintType.PURE_BARCODE, Boolean.TRUE);
+                BinaryBitmap pureBitmap = new BinaryBitmap(new HybridBinarizer(new BufferedImageLuminanceSource(qrSub)));
+                result = new MultiFormatReader().decode(pureBitmap, pureHints);
+            }
         }
         return result.getText();
     }
@@ -159,24 +170,26 @@ public class WhatsAppPassImageIntegrationTest {
     // =========================================================================
 
     @Test
-    @DisplayName("1. WhatsApp image loads correct classpath artwork and preserves dimensions")
+    @DisplayName("1. WhatsApp image loads correct classpath artwork and preserves normalized 1080x1350 dimensions")
     void testWhatsAppImageLoadsCorrectArtworkAndDimensions() throws Exception {
         EventPass pass = generatePass("STUDENT");
         byte[] waImage = passImageService.generateAndSaveWhatsAppPassImage(pass);
 
         assertThat(waImage).isNotNull().isNotEmpty();
+        // Keep well below Meta WhatsApp 5MB media size limit
+        assertThat(waImage.length).isLessThan(5 * 1024 * 1024);
         // PNG magic bytes
         assertThat(waImage[0]).isEqualTo((byte) 0x89);
         assertThat(waImage[1]).isEqualTo((byte) 'P');
         assertThat(waImage[2]).isEqualTo((byte) 'N');
         assertThat(waImage[3]).isEqualTo((byte) 'G');
 
-        BufferedImage template;
-        try (InputStream in = getClass().getResourceAsStream("/passes/rcf whatsapp1.png")) {
-            template = ImageIO.read(in);
-        }
+        BufferedImage template = passImageService.getNormalizedWhatsAppTemplate();
+        assertThat(template).isNotNull();
 
         BufferedImage img = ImageIO.read(new ByteArrayInputStream(waImage));
+        assertThat(img.getWidth()).isEqualTo(1080);
+        assertThat(img.getHeight()).isEqualTo(1350);
         assertThat(img.getWidth()).isEqualTo(template.getWidth());
         assertThat(img.getHeight()).isEqualTo(template.getHeight());
     }
@@ -208,10 +221,8 @@ public class WhatsAppPassImageIntegrationTest {
         byte[] waImage = passImageService.generateAndSaveWhatsAppPassImage(pass);
 
         BufferedImage generatedImg = ImageIO.read(new ByteArrayInputStream(waImage));
-        BufferedImage originalTemplate;
-        try (InputStream in = getClass().getResourceAsStream("/passes/rcf whatsapp1.png")) {
-            originalTemplate = ImageIO.read(in);
-        }
+        BufferedImage originalTemplate = passImageService.getNormalizedWhatsAppTemplate();
+        assertThat(originalTemplate).isNotNull();
 
         // Test pixels well outside the QR box:
         // Top banner: (x=500, y=100)
@@ -241,12 +252,10 @@ public class WhatsAppPassImageIntegrationTest {
         assertThat(frontImg.getWidth()).isEqualTo(1826);
         assertThat(frontImg.getHeight()).isEqualTo(1372);
 
-        BufferedImage template;
-        try (InputStream in = getClass().getResourceAsStream("/passes/rcf whatsapp1.png")) {
-            template = ImageIO.read(in);
-        }
+        BufferedImage template = passImageService.getNormalizedWhatsAppTemplate();
+        assertThat(template).isNotNull();
 
-        // WhatsApp image dimensions: matches template
+        // WhatsApp image dimensions: matches normalized template (1080x1350)
         assertThat(waImg.getWidth()).isEqualTo(template.getWidth());
         assertThat(waImg.getHeight()).isEqualTo(template.getHeight());
 
@@ -321,10 +330,8 @@ public class WhatsAppPassImageIntegrationTest {
         byte[] waImage = passImageService.generateAndSaveWhatsAppPassImage(vipPass);
         assertThat(waImage).isNotNull().isNotEmpty();
 
-        BufferedImage template;
-        try (InputStream in = getClass().getResourceAsStream("/passes/rcf whatsapp1.png")) {
-            template = ImageIO.read(in);
-        }
+        BufferedImage template = passImageService.getNormalizedWhatsAppTemplate();
+        assertThat(template).isNotNull();
 
         BufferedImage img = ImageIO.read(new ByteArrayInputStream(waImage));
         assertThat(img.getWidth()).isEqualTo(template.getWidth());
