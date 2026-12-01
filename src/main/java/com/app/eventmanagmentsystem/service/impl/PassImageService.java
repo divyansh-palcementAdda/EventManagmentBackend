@@ -719,7 +719,7 @@ public class PassImageService {
                 return generateAndSavePassImage(snapshot);
             }
 
-            int width = templateImg.getWidth();   // 1080
+            int width = templateImg.getWidth();   // 1033 (proportionally scaled to height 1350)
             int height = templateImg.getHeight(); // 1350
 
             BufferedImage composite = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
@@ -733,15 +733,15 @@ public class PassImageService {
             // 1. Draw original background artwork completely untouched
             g2d.drawImage(templateImg, 0, 0, null);
 
-            // 2. Designated coordinates scaled relative to 1080x1350 baseline
-            double scaleX = (double) width / 1080.0;
+            // 2. Designated coordinates scaled relative to 1033x1350 baseline (5619x7343 rcf whatsapp1.png)
+            double scaleX = (double) width / 1033.0;
             double scaleY = (double) height / 1350.0;
 
-            int boxX = (int) Math.round(625 * scaleX);
-            int boxY = (int) Math.round(598 * scaleY);
-            int boxW = (int) Math.round(273 * scaleX);
-            int boxH = (int) Math.round(272 * scaleY);
-            int cornerRadius = (int) Math.round(24 * scaleX);
+            int boxX = (int) Math.round(600 * scaleX);
+            int boxY = (int) Math.round(548 * scaleY);
+            int boxW = (int) Math.round(262 * scaleX);
+            int boxH = (int) Math.round(262 * scaleY);
+            int cornerRadius = (int) Math.round(22 * scaleX);
 
             // Render high-contrast solid white rounded backing inside the designated QR box
             g2d.setColor(Color.WHITE);
@@ -751,22 +751,22 @@ public class PassImageService {
             boolean isNoQr = snapshot.isNoQr();
             if (isNoQr) {
                 g2d.setColor(new Color(0x92, 0x40, 0x0e));
-                g2d.setFont(new Font("SansSerif", Font.BOLD, (int) Math.round(30 * scaleX)));
+                g2d.setFont(new Font("SansSerif", Font.BOLD, (int) Math.round(28 * scaleX)));
                 FontMetrics fm = g2d.getFontMetrics();
                 String text1 = "WALK-IN";
                 g2d.drawString(text1, boxX + (boxW - fm.stringWidth(text1)) / 2, boxY + (boxH / 2) - (int) Math.round(8 * scaleY));
 
                 g2d.setColor(new Color(0xb4, 0x53, 0x09));
-                g2d.setFont(new Font("SansSerif", Font.BOLD, (int) Math.round(22 * scaleX)));
+                g2d.setFont(new Font("SansSerif", Font.BOLD, (int) Math.round(21 * scaleX)));
                 fm = g2d.getFontMetrics();
                 String text2 = "NO QR";
-                g2d.drawString(text2, boxX + (boxW - fm.stringWidth(text2)) / 2, boxY + (boxH / 2) + (int) Math.round(24 * scaleY));
+                g2d.drawString(text2, boxX + (boxW - fm.stringWidth(text2)) / 2, boxY + (boxH / 2) + (int) Math.round(22 * scaleY));
             } else {
                 String identifier = snapshot.getPassNumber() != null ? snapshot.getPassNumber() : snapshot.getPassId().toString();
                 String qrData = buildActivationUrl(identifier);
 
                 // High contrast QR code centered in the box with proportional padding
-                int qrSize = (int) Math.round(244 * scaleX);
+                int qrSize = (int) Math.round(236 * scaleX);
                 BufferedImage qrImage = generateQrCodeImage(qrData, qrSize, qrSize);
                 if (qrImage != null) {
                     int qrX = boxX + (boxW - qrSize) / 2;
@@ -776,10 +776,10 @@ public class PassImageService {
             }
 
             // 4. Strip 1 (Below QR): Last sequence on pass (e.g. #0001, #0501)
-            int strip1X = (int) Math.round(625 * scaleX);
-            int strip1Y = (int) Math.round(876 * scaleY);
-            int strip1W = (int) Math.round(273 * scaleX);
-            int strip1H = (int) Math.round(50 * scaleY);
+            int strip1X = (int) Math.round(600 * scaleX);
+            int strip1Y = (int) Math.round(815 * scaleY);
+            int strip1W = (int) Math.round(262 * scaleX);
+            int strip1H = (int) Math.round(49 * scaleY);
 
             String seqText;
             if (snapshot.getPassNumber() != null && snapshot.getPassNumber().contains("-")) {
@@ -796,7 +796,7 @@ public class PassImageService {
             }
 
             g2d.setColor(new Color(0x12, 0x12, 0x12));
-            int seqFontSize = (int) Math.round(24 * scaleX);
+            int seqFontSize = (int) Math.round(23 * scaleX);
             g2d.setFont(new Font("SansSerif", Font.BOLD, seqFontSize));
             FontMetrics fmSeq = g2d.getFontMetrics();
             int seqTextX = strip1X + (strip1W - fmSeq.stringWidth(seqText)) / 2;
@@ -804,10 +804,10 @@ public class PassImageService {
             g2d.drawString(seqText, seqTextX, seqTextY);
 
             // 5. Strip 2 (Below Sequence): Name of attendee who activated the pass
-            int strip2X = (int) Math.round(625 * scaleX);
-            int strip2Y = (int) Math.round(933 * scaleY);
-            int strip2W = (int) Math.round(273 * scaleX);
-            int strip2H = (int) Math.round(50 * scaleY);
+            int strip2X = (int) Math.round(600 * scaleX);
+            int strip2Y = (int) Math.round(870 * scaleY);
+            int strip2W = (int) Math.round(262 * scaleX);
+            int strip2H = (int) Math.round(48 * scaleY);
 
             String attendeeName = snapshot.getAttendeeName();
             if (attendeeName != null && !attendeeName.trim().isBlank()) {

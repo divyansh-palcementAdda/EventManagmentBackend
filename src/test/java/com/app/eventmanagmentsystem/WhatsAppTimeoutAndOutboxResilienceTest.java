@@ -1,35 +1,61 @@
 package com.app.eventmanagmentsystem;
 
-import com.app.eventmanagmentsystem.model.*;
-import com.app.eventmanagmentsystem.model.enums.*;
-import com.app.eventmanagmentsystem.payload.pass.ActivatePassRequest;
-import com.app.eventmanagmentsystem.payload.whatsapp.BotsenseMessageResponse;
-import com.app.eventmanagmentsystem.repository.*;
-import com.app.eventmanagmentsystem.service.BotsenseApiClient;
-import com.app.eventmanagmentsystem.service.impl.PassActivationService;
-import com.app.eventmanagmentsystem.service.impl.WhatsAppNotificationService;
-import com.app.eventmanagmentsystem.service.impl.WhatsAppOutboxProcessor;
-import com.app.eventmanagmentsystem.service.impl.WhatsAppSettingsService;
-import com.app.eventmanagmentsystem.util.QrTokenUtil;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ActiveProfiles;
 
-import java.time.Duration;
-import java.time.Instant;
-import java.util.*;
-import java.util.concurrent.*;
-import java.util.concurrent.atomic.AtomicInteger;
-
-import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.*;
-import static org.mockito.Mockito.*;
-
-import org.springframework.test.annotation.DirtiesContext;
+import com.app.eventmanagmentsystem.model.Attendee;
+import com.app.eventmanagmentsystem.model.EmailOutbox;
+import com.app.eventmanagmentsystem.model.Event;
+import com.app.eventmanagmentsystem.model.EventPass;
+import com.app.eventmanagmentsystem.model.WhatsAppNotificationSettings;
+import com.app.eventmanagmentsystem.model.WhatsAppOutbox;
+import com.app.eventmanagmentsystem.model.enums.EventStatus;
+import com.app.eventmanagmentsystem.model.enums.PassStatus;
+import com.app.eventmanagmentsystem.model.enums.WhatsAppNotificationType;
+import com.app.eventmanagmentsystem.model.enums.WhatsAppOutboxStatus;
+import com.app.eventmanagmentsystem.payload.pass.ActivatePassRequest;
+import com.app.eventmanagmentsystem.payload.whatsapp.BotsenseMessageResponse;
+import com.app.eventmanagmentsystem.repository.AttendeeRepository;
+import com.app.eventmanagmentsystem.repository.EmailOutboxRepository;
+import com.app.eventmanagmentsystem.repository.EventPassRepository;
+import com.app.eventmanagmentsystem.repository.EventRepository;
+import com.app.eventmanagmentsystem.repository.WhatsAppMessageLogRepository;
+import com.app.eventmanagmentsystem.repository.WhatsAppNotificationSettingsRepository;
+import com.app.eventmanagmentsystem.repository.WhatsAppOutboxRepository;
+import com.app.eventmanagmentsystem.service.BotsenseApiClient;
+import com.app.eventmanagmentsystem.service.impl.PassActivationService;
+import com.app.eventmanagmentsystem.service.impl.WhatsAppNotificationService;
+import com.app.eventmanagmentsystem.service.impl.WhatsAppOutboxProcessor;
+import com.app.eventmanagmentsystem.service.impl.WhatsAppSettingsService;
+import com.app.eventmanagmentsystem.util.QrTokenUtil;
 
 @SpringBootTest
 @ActiveProfiles("test")

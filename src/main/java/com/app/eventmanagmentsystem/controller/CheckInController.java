@@ -1,33 +1,34 @@
 package com.app.eventmanagmentsystem.controller;
 
 import com.app.eventmanagmentsystem.payload.ApiResponse;
-import com.app.eventmanagmentsystem.payload.checkin.CheckInRequest;
-import com.app.eventmanagmentsystem.payload.checkin.CheckInResponse;
-import com.app.eventmanagmentsystem.payload.checkin.CheckInStatsResponse;
-import com.app.eventmanagmentsystem.payload.checkin.CheckInVerificationResponse;
+import com.app.eventmanagmentsystem.payload.checkin.*;
+import com.app.eventmanagmentsystem.service.impl.CheckInManifestService;
 import com.app.eventmanagmentsystem.service.impl.CheckInService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.responses.ApiResponses;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
+import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
+import java.time.Instant;
 import java.util.UUID;
 
-@Tag(name = "Check-In", description = "Endpoints for gatekeeper check-in scan and event entry verification")
+@Tag(name = "Check-In", description = "Endpoints for gatekeeper check-in scan, idempotent confirmation, offline manifest, and sync")
 @RestController
-@RequestMapping("/api/v1/checkin")
+@RequestMapping({"/api/v1/checkin", "/api/v1/check-in"})
 @RequiredArgsConstructor
 public class CheckInController {
 
     private final CheckInService checkInService;
+    private final CheckInManifestService manifestService;
 
     @Operation(
             summary = "Verify pass for check-in",
-            description = "Inspects pass status, attendee details, day validity, and check-in history without recording check-in. Requires CHECKIN_SCAN permission."
+            description = "Lightweight verification of pass status, day validity, and check-in history without recording check-in. Requires CHECKIN_SCAN permission."
     )
     @PostMapping("/verify")
     public ResponseEntity<ApiResponse<CheckInVerificationResponse>> verifyPass(
@@ -37,22 +38,67 @@ public class CheckInController {
     }
 
     @Operation(
-            summary = "Perform check-in entry scan",
-            description = "Validates the QR token, ensures the pass is ACTIVATED and not revoked, verifies the authenticated gatekeeper is assigned to the event, and records a single-use CheckIn entry. Requires CHECKIN_SCAN permission."
+            summary = "Perform idempotent check-in entry scan",
+            description = "Validates the QR token/passId, ensures the pass is ACTIVATED and not revoked, verifies gatekeeper access, and commits an idempotent CheckIn entry. Requires CHECKIN_SCAN permission."
     )
     @ApiResponses({
             @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "201", description = "Check-in successful"),
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "200", description = "Idempotent replay of existing check-in"),
             @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "401", description = "Invalid QR token or pass belongs to different event"),
             @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "403", description = "Gatekeeper is not assigned to this event"),
-            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "409", description = "Pass has already been checked in"),
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "409", description = "Pass already checked in or idempotency key mismatch"),
             @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "410", description = "Pass has been revoked"),
             @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "422", description = "Pass has not been activated yet")
     })
-    @PostMapping
-    public ResponseEntity<ApiResponse<CheckInResponse>> checkIn(@Valid @RequestBody CheckInRequest request) {
-        CheckInResponse response = checkInService.performCheckIn(request);
-        return ResponseEntity.status(HttpStatus.CREATED)
-                .body(ApiResponse.success("Check-in successful", response));
+    @PostMapping({"", "/confirm"})
+    public ResponseEntity<ApiResponse<CheckInResponse>> checkIn(
+            @Valid @RequestBody CheckInRequest request,
+            @RequestHeader(value = "X-Idempotency-Key", required = false) String headerIdempotencyKey) {
+        if ((request.getIdempotencyKey() == null || request.getIdempotencyKey().isBlank())
+                && headerIdempotencyKey != null && !headerIdempotencyKey.isBlank()) {
+            request.setIdempotencyKey(headerIdempotencyKey.trim());
+        }
+        CheckInResponse response = checkInService.confirmCheckInWithConcurrencyRetry(request);
+        HttpStatus status = response.isReplayed() ? HttpStatus.OK : HttpStatus.CREATED;
+        String msg = response.isReplayed() ? "Check-in already confirmed (idempotent replay)" : "Check-in successful";
+        return ResponseEntity.status(status)
+                .body(ApiResponse.success(msg, response));
+    }
+
+    @Operation(
+            summary = "Download paginated offline check-in manifest for an authorized event",
+            description = "Returns compact pass verification snapshots (without unnecessary attendee PII) for offline IndexedDB caching. Requires CHECKIN_SCAN permission."
+    )
+    @GetMapping("/events/{eventId}/manifest")
+    public ResponseEntity<ApiResponse<CheckInManifestResponse>> getEventManifest(
+            @PathVariable UUID eventId,
+            @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) Instant since,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "1000") int size) {
+        CheckInManifestResponse manifest = manifestService.getEventManifest(eventId, since, page, size);
+        return ResponseEntity.ok(ApiResponse.success(manifest));
+    }
+
+    @Operation(
+            summary = "Check offline manifest version and update status",
+            description = "Lightweight metadata endpoint allowing devices to verify whether their local manifest cache is current. Requires CHECKIN_SCAN permission."
+    )
+    @GetMapping("/events/{eventId}/manifest/status")
+    public ResponseEntity<ApiResponse<CheckInManifestStatusResponse>> getEventManifestStatus(
+            @PathVariable UUID eventId) {
+        CheckInManifestStatusResponse status = manifestService.getManifestStatus(eventId);
+        return ResponseEntity.ok(ApiResponse.success(status));
+    }
+
+    @Operation(
+            summary = "Synchronize offline check-in batch",
+            description = "Processes queued offline check-in operations idempotently in isolated transactions and returns per-operation confirmations or conflict statuses. Requires CHECKIN_SCAN permission."
+    )
+    @PostMapping("/sync")
+    public ResponseEntity<ApiResponse<BatchSyncCheckInResponse>> syncCheckIns(
+            @Valid @RequestBody BatchSyncCheckInRequest request) {
+        BatchSyncCheckInResponse response = checkInService.syncBatch(request);
+        return ResponseEntity.ok(ApiResponse.success("Sync batch processed", response));
     }
 
     @Operation(

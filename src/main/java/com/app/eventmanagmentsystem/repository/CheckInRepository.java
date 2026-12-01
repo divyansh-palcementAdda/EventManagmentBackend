@@ -64,4 +64,10 @@ public interface CheckInRepository extends JpaRepository<CheckIn, UUID> {
     Set<UUID> findGoodiesNotProvidedPassIdsByEventId(@Param("eventId") UUID eventId);
 
     Page<CheckIn> findByEventIdAndGoodiesProvided(UUID eventId, boolean goodiesProvided, Pageable pageable);
+
+    @Query("SELECT c.pass.id, c.eventDay.id, c.goodiesProvided FROM CheckIn c WHERE c.pass.id IN :passIds")
+    List<Object[]> findCheckInSummaryByPassIds(@Param("passIds") Collection<UUID> passIds);
+
+    @Query("SELECT MAX(c.checkedInAt) FROM CheckIn c WHERE c.event.id = :eventId")
+    Optional<java.time.Instant> findLatestCheckInAtByEventId(@Param("eventId") UUID eventId);
 }

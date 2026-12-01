@@ -86,4 +86,22 @@ public class CheckIn extends BaseEntity {
      */
     @Column(name = "goodies_provided_by_name", length = 150)
     private String goodiesProvidedByName;
+
+    /**
+     * Authorized staff device identifier (for offline-first sync & audit traceability).
+     */
+    @Column(name = "device_id", length = 120, updatable = false)
+    private String deviceId;
+
+    /**
+     * Client-generated offline operation UUID (correlated with idempotency key).
+     */
+    @Column(name = "offline_operation_id", length = 100, updatable = false)
+    private String offlineOperationId;
+
+    /**
+     * Device-recorded scan timestamp when queued offline (informational only; checkedInAt remains server authoritative).
+     */
+    @Column(name = "scanned_at", updatable = false)
+    private Instant scannedAt;
 }

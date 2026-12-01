@@ -143,6 +143,68 @@ public interface EventPassRepository extends JpaRepository<EventPass, UUID>, Jpa
 
     @Query("SELECT COUNT(p) FROM EventPass p WHERE p.allotment.id = :allotmentId AND p.status = 'ACTIVATED'")
     long countActivatedByAllotmentId(@Param("allotmentId") UUID allotmentId);
+
+    /**
+     * Single-query optimized fetch for check-in pass verification (eliminates 5 sequential lookup queries + N+1 lazy loads).
+     */
+    @Query("SELECT DISTINCT p FROM EventPass p " +
+           "LEFT JOIN FETCH p.event " +
+           "LEFT JOIN FETCH p.attendee " +
+           "LEFT JOIN FETCH p.validDays " +
+           "WHERE p.passNumber = :identifier " +
+           "OR p.uniqueCode = :identifier " +
+           "OR p.tokenHash = :tokenHash " +
+           "OR p.tokenHash = :identifier " +
+           "OR (:uuid IS NOT NULL AND p.id = :uuid)")
+    Optional<EventPass> findForCheckInVerify(
+            @Param("identifier") String identifier,
+            @Param("tokenHash") String tokenHash,
+            @Param("uuid") UUID uuid
+    );
+
+    /**
+     * Pessimistic write lock lookup by direct pass UUID with event + attendee pre-fetched.
+     */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("SELECT p FROM EventPass p LEFT JOIN FETCH p.event LEFT JOIN FETCH p.attendee WHERE p.id = :passId")
+    Optional<EventPass> findByIdForCheckInWithLock(@Param("passId") UUID passId);
+
+    /**
+     * Single-query pessimistic write lock lookup by pass identifier / token / UUID with event + attendee pre-fetched.
+     */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("SELECT p FROM EventPass p LEFT JOIN FETCH p.event LEFT JOIN FETCH p.attendee " +
+           "WHERE p.passNumber = :identifier " +
+           "OR p.uniqueCode = :identifier " +
+           "OR p.tokenHash = :tokenHash " +
+           "OR p.tokenHash = :identifier " +
+           "OR (:uuid IS NOT NULL AND p.id = :uuid)")
+    Optional<EventPass> findForCheckInConfirmWithLock(
+            @Param("identifier") String identifier,
+            @Param("tokenHash") String tokenHash,
+            @Param("uuid") UUID uuid
+    );
+
+    @Query(value = "SELECT p FROM EventPass p WHERE p.event.id = :eventId ORDER BY p.sequenceNumber ASC, p.id ASC",
+           countQuery = "SELECT COUNT(p) FROM EventPass p WHERE p.event.id = :eventId")
+    Page<EventPass> findManifestPassesByEventId(@Param("eventId") UUID eventId, Pageable pageable);
+
+    @Query(value = "SELECT p FROM EventPass p WHERE p.event.id = :eventId " +
+                   "AND (p.updatedAt >= :since OR EXISTS (SELECT 1 FROM CheckIn c WHERE c.pass.id = p.id AND c.checkedInAt >= :since)) " +
+                   "ORDER BY p.updatedAt ASC, p.id ASC",
+           countQuery = "SELECT COUNT(p) FROM EventPass p WHERE p.event.id = :eventId " +
+                        "AND (p.updatedAt >= :since OR EXISTS (SELECT 1 FROM CheckIn c WHERE c.pass.id = p.id AND c.checkedInAt >= :since))")
+    Page<EventPass> findManifestPassesByEventIdSince(
+            @Param("eventId") UUID eventId,
+            @Param("since") java.time.Instant since,
+            Pageable pageable
+    );
+
+    @Query("SELECT p.id, d.id FROM EventPass p JOIN p.validDays d WHERE p.id IN :passIds")
+    List<Object[]> findValidDayMappingsByPassIds(@Param("passIds") java.util.Collection<UUID> passIds);
+
+    @Query("SELECT MAX(p.updatedAt) FROM EventPass p WHERE p.event.id = :eventId")
+    Optional<java.time.Instant> findLatestUpdatedAtByEventId(@Param("eventId") UUID eventId);
 }
 
 

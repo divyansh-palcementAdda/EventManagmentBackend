@@ -204,5 +204,50 @@ public class PassLookupUtil {
 
         return Optional.empty();
     }
+
+    /**
+     * High-performance single-query pass lookup for check-in verification.
+     * Pre-fetches event, attendee, and validDays in one DB round-trip.
+     */
+    public Optional<EventPass> findPassForCheckInVerify(UUID passId, String rawInput) {
+        if (passId != null && (rawInput == null || rawInput.isBlank())) {
+            return passRepository.findForCheckInVerify(passId.toString(), "", passId);
+        }
+        String identifier = extractIdentifier(rawInput);
+        if (identifier.isBlank()) {
+            if (passId != null) {
+                return passRepository.findForCheckInVerify(passId.toString(), "", passId);
+            }
+            return Optional.empty();
+        }
+        String tokenHash = qrTokenUtil.hashToken(identifier);
+        UUID uuid = passId != null ? passId : parseUuidOrNull(identifier);
+        return passRepository.findForCheckInVerify(identifier, tokenHash, uuid);
+    }
+
+    /**
+     * High-performance single-query pessimistic-write lock lookup for check-in confirmation.
+     * Prefers direct primary key lock when passId is known.
+     */
+    public Optional<EventPass> findPassForCheckInConfirmWithLock(UUID passId, String rawInput) {
+        if (passId != null) {
+            return passRepository.findByIdForCheckInWithLock(passId);
+        }
+        String identifier = extractIdentifier(rawInput);
+        if (identifier.isBlank()) {
+            return Optional.empty();
+        }
+        String tokenHash = qrTokenUtil.hashToken(identifier);
+        UUID uuid = parseUuidOrNull(identifier);
+        return passRepository.findForCheckInConfirmWithLock(identifier, tokenHash, uuid);
+    }
+
+    private UUID parseUuidOrNull(String value) {
+        try {
+            return UUID.fromString(value);
+        } catch (IllegalArgumentException ignored) {
+            return null;
+        }
+    }
 }
 

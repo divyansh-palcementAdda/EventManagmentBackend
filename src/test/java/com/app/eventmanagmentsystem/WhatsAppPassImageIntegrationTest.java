@@ -133,15 +133,15 @@ public class WhatsAppPassImageIntegrationTest {
     private String decodeQrFromImage(byte[] imageBytes) throws Exception {
         BufferedImage img = ImageIO.read(new ByteArrayInputStream(imageBytes));
         assertThat(img).isNotNull();
-        double scaleX = (double) img.getWidth() / 1080.0;
+        double scaleX = (double) img.getWidth() / 1033.0;
         double scaleY = (double) img.getHeight() / 1350.0;
         // Crop strictly inside the white rounded box so dark rounded-corner pixels do not interfere
         int padX = (int) Math.round(10 * scaleX);
         int padY = (int) Math.round(10 * scaleY);
-        int boxX = (int) Math.round(625 * scaleX) + padX;
-        int boxY = (int) Math.round(598 * scaleY) + padY;
-        int boxW = (int) Math.round(273 * scaleX) - (2 * padX);
-        int boxH = (int) Math.round(272 * scaleY) - (2 * padY);
+        int boxX = (int) Math.round(600 * scaleX) + padX;
+        int boxY = (int) Math.round(548 * scaleY) + padY;
+        int boxW = (int) Math.round(262 * scaleX) - (2 * padX);
+        int boxH = (int) Math.round(262 * scaleY) - (2 * padY);
 
         BufferedImage qrSub = img.getSubimage(boxX, boxY, boxW, boxH);
         Map<DecodeHintType, Object> hints = new EnumMap<>(DecodeHintType.class);
@@ -188,7 +188,7 @@ public class WhatsAppPassImageIntegrationTest {
         assertThat(template).isNotNull();
 
         BufferedImage img = ImageIO.read(new ByteArrayInputStream(waImage));
-        assertThat(img.getWidth()).isEqualTo(1080);
+        assertThat(img.getWidth()).isLessThanOrEqualTo(1080);
         assertThat(img.getHeight()).isEqualTo(1350);
         assertThat(img.getWidth()).isEqualTo(template.getWidth());
         assertThat(img.getHeight()).isEqualTo(template.getHeight());
@@ -202,10 +202,10 @@ public class WhatsAppPassImageIntegrationTest {
 
         BufferedImage img = ImageIO.read(new ByteArrayInputStream(waImage));
 
-        double scaleX = (double) img.getWidth() / 1080.0;
+        double scaleX = (double) img.getWidth() / 1033.0;
         double scaleY = (double) img.getHeight() / 1350.0;
-        int qrCenterX = (int) Math.round(762 * scaleX);
-        int qrCenterY = (int) Math.round(734 * scaleY);
+        int qrCenterX = (int) Math.round(731 * scaleX);
+        int qrCenterY = (int) Math.round(679 * scaleY);
         int centerRgb = img.getRGB(qrCenterX, qrCenterY);
         int r = (centerRgb >> 16) & 0xFF;
         int g = (centerRgb >> 8) & 0xFF;
@@ -398,9 +398,12 @@ public class WhatsAppPassImageIntegrationTest {
         byte[] waImage = passImageService.getOrGenerateWhatsAppPassImage(pass.getId(), true);
         assertThat(waImage).isNotNull().isNotEmpty();
 
+        BufferedImage template = passImageService.getNormalizedWhatsAppTemplate();
         BufferedImage img = ImageIO.read(new ByteArrayInputStream(waImage));
-        assertThat(img.getWidth()).isEqualTo(1080);
+        assertThat(img.getWidth()).isLessThanOrEqualTo(1080);
         assertThat(img.getHeight()).isEqualTo(1350);
+        assertThat(img.getWidth()).isEqualTo(template.getWidth());
+        assertThat(img.getHeight()).isEqualTo(template.getHeight());
 
         // QR decodes correctly
         String decoded = decodeQrFromImage(waImage);
@@ -408,8 +411,8 @@ public class WhatsAppPassImageIntegrationTest {
 
         // Check Strip 1 (Sequence #0001) has dark pixels rendered in cream strip
         boolean foundDarkPixelInStrip1 = false;
-        for (int y = 880; y <= 920; y++) {
-            for (int x = 650; x <= 870; x++) {
+        for (int y = 825; y <= 855; y++) {
+            for (int x = 620; x <= 840; x++) {
                 int rgb = img.getRGB(x, y);
                 int r = (rgb >> 16) & 0xFF;
                 int g = (rgb >> 8) & 0xFF;
@@ -425,8 +428,8 @@ public class WhatsAppPassImageIntegrationTest {
 
         // Check Strip 2 (Attendee Name: RAHUL SHARMA) has dark pixels rendered in cream strip
         boolean foundDarkPixelInStrip2 = false;
-        for (int y = 940; y <= 975; y++) {
-            for (int x = 650; x <= 870; x++) {
+        for (int y = 880; y <= 908; y++) {
+            for (int x = 620; x <= 840; x++) {
                 int rgb = img.getRGB(x, y);
                 int r = (rgb >> 16) & 0xFF;
                 int g = (rgb >> 8) & 0xFF;
