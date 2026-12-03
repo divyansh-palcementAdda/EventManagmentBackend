@@ -80,6 +80,16 @@ public interface EventPassRepository extends JpaRepository<EventPass, UUID>, Jpa
            "GROUP BY UPPER(p.category), pc.code, pc.id, epc.id, p.status")
     List<Object[]> countByEventIdGroupByCategoryDetailsAndStatus(@Param("eventId") UUID eventId);
 
+    @Query("SELECT p.id, p.status, UPPER(p.category), pc.code, pc.id, epc.id " +
+           "FROM EventPass p " +
+           "LEFT JOIN p.passCategory pc " +
+           "LEFT JOIN p.eventCategory epc " +
+           "WHERE p.event.id = :eventId")
+    List<Object[]> findPassStatsRowsByEventId(@Param("eventId") UUID eventId);
+
+    @Query("SELECT p.id, d.id FROM EventPass p JOIN p.validDays d WHERE p.event.id = :eventId")
+    List<Object[]> findValidDayMappingsByEventId(@Param("eventId") UUID eventId);
+
     List<EventPass> findByEventIdAndSequenceNumberBetweenOrderBySequenceNumberAsc(UUID eventId, Long fromSeq, Long toSeq);
 
     List<EventPass> findByEventIdOrderBySequenceNumberAsc(UUID eventId);

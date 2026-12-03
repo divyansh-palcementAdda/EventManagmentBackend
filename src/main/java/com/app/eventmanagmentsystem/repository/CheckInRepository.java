@@ -39,6 +39,9 @@ public interface CheckInRepository extends JpaRepository<CheckIn, UUID> {
     @Query("SELECT COUNT(c) FROM CheckIn c WHERE c.event.id = :eventId AND c.eventDay.id = :eventDayId")
     long countByEventIdAndEventDayId(@Param("eventId") UUID eventId, @Param("eventDayId") UUID eventDayId);
 
+    @Query("SELECT c.eventDay.id, COUNT(c) FROM CheckIn c WHERE c.event.id = :eventId GROUP BY c.eventDay.id")
+    List<Object[]> countCheckInsGroupedByEventDayId(@Param("eventId") UUID eventId);
+
     @Query("SELECT DISTINCT c.pass.id FROM CheckIn c WHERE c.event.id = :eventId")
     Set<UUID> findCheckedInPassIdsByEventId(@Param("eventId") UUID eventId);
 

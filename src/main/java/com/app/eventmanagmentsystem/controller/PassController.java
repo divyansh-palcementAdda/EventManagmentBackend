@@ -157,6 +157,7 @@ public class PassController {
                         @Parameter(description = "Pass category filter: STUDENT, OTHER, VIP, etc.") @RequestParam(required = false) String category,
                         @Parameter(description = "Check-in status: ALL, CHECKED_IN, NOT_CHECKED_IN") @RequestParam(required = false) String checkInStatus,
                         @Parameter(description = "Permitted event day filter") @RequestParam(required = false) UUID eventDayId,
+                        @Parameter(description = "Exact day combination filter (list of eventDay UUIDs)") @RequestParam(required = false) List<UUID> exactDayIds,
                         @Parameter(description = "From sequence number") @RequestParam(required = false) Long fromSequence,
                         @Parameter(description = "To sequence number") @RequestParam(required = false) Long toSequence,
                         @Parameter(description = "Field to sort by") @RequestParam(required = false, defaultValue = "sequenceNumber") String sortBy,
@@ -170,7 +171,7 @@ public class PassController {
                                 Sort.by(direction, safeSortBy));
 
                 Page<PassResponse> result = passGenerationService.searchPassesByEvent(
-                                eventId, search, status, category, checkInStatus, eventDayId, fromSequence, toSequence, pageable);
+                                eventId, search, status, category, checkInStatus, eventDayId, exactDayIds, fromSequence, toSequence, pageable);
                 return ResponseEntity.ok(ApiResponse.success(result));
         }
 

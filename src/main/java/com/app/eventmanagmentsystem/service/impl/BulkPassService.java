@@ -67,6 +67,7 @@ import com.app.eventmanagmentsystem.repository.EventPassRepository;
 import com.app.eventmanagmentsystem.repository.EventRepository;
 import com.app.eventmanagmentsystem.repository.specification.PassSpecification;
 import com.app.eventmanagmentsystem.service.interfaces.AuditLogService;
+import com.app.eventmanagmentsystem.util.PassDateFormatter;
 import com.app.eventmanagmentsystem.util.PhoneNumberUtil;
 
 import lombok.RequiredArgsConstructor;
@@ -194,6 +195,7 @@ public class BulkPassService {
         }
 
         Map<String, PassStatsResponse.CategoryStats> categoryStats = new LinkedHashMap<>();
+        List<PassStatsResponse.CategoryStats> orderedCategories = new ArrayList<>();
         if (eventPassCategoryRepository != null) {
             List<EventPassCategory> eventCats = eventPassCategoryRepository.findByEventIdOrderByDisplayOrderAsc(eventId);
             if (eventCats != null) {
@@ -213,74 +215,161 @@ public class BulkPassService {
                             .revoked(0)
                             .build();
 
-                    categoryStats.put(code.toUpperCase(), cs);
-                    categoryStats.put(code, cs);
-                    categoryStats.put(name.toUpperCase(), cs);
-                    String cleanCode = code.replaceAll("[^A-Za-z0-9]", "").toUpperCase();
-                    if (!cleanCode.isEmpty()) {
-                        categoryStats.put(cleanCode, cs);
-                    }
-                    if (catId != null) {
-                        categoryStats.put(catId.toString(), cs);
-                    }
-                    if (epc.getId() != null) {
-                        categoryStats.put(epc.getId().toString(), cs);
-                    }
+                    orderedCategories.add(cs);
+                    registerCategoryAliases(categoryStats, cs, code, name, catId, epc.getId());
                 }
             }
         }
 
-        List<Object[]> catGroups = passRepository.countByEventIdGroupByCategoryDetailsAndStatus(eventId);
-        if (catGroups != null) {
-            for (Object[] row : catGroups) {
-                String catRaw = row[0] != null ? row[0].toString().trim() : null;
-                String pcCode = row[1] != null ? row[1].toString().trim() : null;
-                UUID pcId = (UUID) row[2];
-                UUID epcId = (UUID) row[3];
-                PassStatus st = (PassStatus) row[4];
-                long count = ((Number) row[5]).longValue();
-
-                PassStatsResponse.CategoryStats cs = null;
-                if (epcId != null) cs = categoryStats.get(epcId.toString());
-                if (cs == null && pcId != null) cs = categoryStats.get(pcId.toString());
-                if (cs == null && pcCode != null) cs = categoryStats.get(pcCode.toUpperCase());
-                if (cs == null && catRaw != null) cs = categoryStats.get(catRaw.toUpperCase());
-                if (cs == null && catRaw != null) {
-                    String clean = catRaw.replaceAll("[^A-Za-z0-9]", "").toUpperCase();
-                    cs = categoryStats.get(clean);
-                }
-
-                if (cs == null) {
-                    String finalCode = pcCode != null ? pcCode : (catRaw != null ? catRaw : "OTHER");
-                    cs = PassStatsResponse.CategoryStats.builder()
-                            .categoryCode(finalCode)
-                            .categoryName(finalCode)
-                            .total(0)
-                            .available(0)
-                            .activated(0)
-                            .revoked(0)
-                            .build();
-                    categoryStats.put(finalCode.toUpperCase(), cs);
-                    String clean = finalCode.replaceAll("[^A-Za-z0-9]", "").toUpperCase();
-                    if (!clean.isEmpty()) {
-                        categoryStats.put(clean, cs);
-                    }
-                }
-
-                cs.setTotal(cs.getTotal() + count);
-                if (st == PassStatus.ACTIVATED) {
-                    cs.setActivated(cs.getActivated() + count);
-                } else if (st == PassStatus.NOT_ACTIVATED) {
-                    cs.setAvailable(cs.getAvailable() + count);
-                } else if (st == PassStatus.REVOKED) {
-                    cs.setRevoked(cs.getRevoked() + count);
-                }
-            }
-        }
-
-        List<PassStatsResponse.CategoryStats> categoriesList = categoryStats.values().stream()
-                .distinct()
+        List<EventDay> sortedEventDays = eventDayRepository.findByEventIdOrderByDayNumberAsc(eventId).stream()
+                .sorted(Comparator.comparingInt(EventDay::getDayNumber)
+                        .thenComparing(EventDay::getEventDate, Comparator.nullsLast(Comparator.naturalOrder())))
                 .collect(Collectors.toList());
+
+        Map<UUID, EventDay> eventDayById = new LinkedHashMap<>();
+        Map<UUID, Integer> dayIndexById = new HashMap<>();
+        for (int i = 0; i < sortedEventDays.size(); i++) {
+            EventDay d = sortedEventDays.get(i);
+            eventDayById.put(d.getId(), d);
+            dayIndexById.put(d.getId(), i);
+        }
+
+        List<Object[]> passRows = passRepository.findPassStatsRowsByEventId(eventId);
+        Map<UUID, Set<UUID>> validDaysByPassId = new HashMap<>();
+        if (!sortedEventDays.isEmpty() && passRows != null && !passRows.isEmpty()) {
+            List<Object[]> dayMappings = passRepository.findValidDayMappingsByEventId(eventId);
+            if (dayMappings != null) {
+                for (Object[] mapping : dayMappings) {
+                    UUID passId = (UUID) mapping[0];
+                    UUID dayId = (UUID) mapping[1];
+                    if (passId != null && dayId != null && eventDayById.containsKey(dayId)) {
+                        validDaysByPassId.computeIfAbsent(passId, k -> new HashSet<>()).add(dayId);
+                    }
+                }
+            }
+        }
+
+        Map<UUID, Long> checkInsByDayId = new HashMap<>();
+        if (!sortedEventDays.isEmpty()) {
+            List<Object[]> checkInDayRows = checkInRepository.countCheckInsGroupedByEventDayId(eventId);
+            if (checkInDayRows != null) {
+                for (Object[] r : checkInDayRows) {
+                    if (r[0] != null && r[1] != null) {
+                        checkInsByDayId.put((UUID) r[0], ((Number) r[1]).longValue());
+                    }
+                }
+            }
+        }
+
+        // Track per-day and exact-combination accumulators
+        Map<UUID, DayAccumulator> dayAccumulators = new LinkedHashMap<>();
+        for (EventDay d : sortedEventDays) {
+            dayAccumulators.put(d.getId(), new DayAccumulator(List.of(d)));
+        }
+
+        Map<String, DayAccumulator> comboAccumulators = new LinkedHashMap<>();
+        if (!sortedEventDays.isEmpty() && sortedEventDays.size() <= 5) {
+            for (List<EventDay> combo : generateAllDayCombinations(sortedEventDays)) {
+                String key = buildCombinationKey(combo);
+                comboAccumulators.put(key, new DayAccumulator(combo));
+            }
+        }
+
+        if (passRows != null && !passRows.isEmpty()) {
+            for (Object[] row : passRows) {
+                UUID passId = (UUID) row[0];
+                PassStatus st = (PassStatus) row[1];
+                String catRaw = row[2] != null ? row[2].toString().trim() : null;
+                String pcCode = row[3] != null ? row[3].toString().trim() : null;
+                UUID pcId = (UUID) row[4];
+                UUID epcId = (UUID) row[5];
+
+                PassStatsResponse.CategoryStats cs = resolveOrCreateCategoryStats(
+                        categoryStats, orderedCategories, catRaw, pcCode, pcId, epcId);
+                incrementCategoryCounts(cs, st, 1);
+
+                if (!sortedEventDays.isEmpty()) {
+                    Set<UUID> assigned = validDaysByPassId.get(passId);
+                    List<EventDay> resolvedDays;
+                    if (assigned == null || assigned.isEmpty()) {
+                        resolvedDays = sortedEventDays;
+                    } else {
+                        resolvedDays = assigned.stream()
+                                .map(eventDayById::get)
+                                .filter(d -> d != null)
+                                .sorted(Comparator.comparingInt(day -> dayIndexById.getOrDefault(day.getId(), Integer.MAX_VALUE)))
+                                .collect(Collectors.toList());
+                        if (resolvedDays.isEmpty()) {
+                            resolvedDays = sortedEventDays;
+                        }
+                    }
+
+                    final List<EventDay> effectiveDays = resolvedDays;
+                    for (EventDay d : effectiveDays) {
+                        DayAccumulator dayAcc = dayAccumulators.get(d.getId());
+                        if (dayAcc != null) {
+                            dayAcc.record(cs, st);
+                        }
+                    }
+
+                    String comboKey = buildCombinationKey(effectiveDays);
+                    DayAccumulator comboAcc = comboAccumulators.computeIfAbsent(
+                            comboKey, k -> new DayAccumulator(effectiveDays));
+                    comboAcc.record(cs, st);
+                }
+            }
+        } else {
+            List<Object[]> catGroups = passRepository.countByEventIdGroupByCategoryDetailsAndStatus(eventId);
+            if (catGroups != null) {
+                for (Object[] row : catGroups) {
+                    String catRaw = row[0] != null ? row[0].toString().trim() : null;
+                    String pcCode = row[1] != null ? row[1].toString().trim() : null;
+                    UUID pcId = (UUID) row[2];
+                    UUID epcId = (UUID) row[3];
+                    PassStatus st = (PassStatus) row[4];
+                    long count = ((Number) row[5]).longValue();
+
+                    PassStatsResponse.CategoryStats cs = resolveOrCreateCategoryStats(
+                            categoryStats, orderedCategories, catRaw, pcCode, pcId, epcId);
+                    incrementCategoryCounts(cs, st, count);
+                }
+            }
+        }
+
+        // Ensure single-day and all-days entries exist even if sortedEventDays.size() > 5
+        if (sortedEventDays.size() > 5) {
+            for (EventDay d : sortedEventDays) {
+                List<EventDay> single = List.of(d);
+                comboAccumulators.putIfAbsent(buildCombinationKey(single), new DayAccumulator(single));
+            }
+            comboAccumulators.putIfAbsent(buildCombinationKey(sortedEventDays), new DayAccumulator(sortedEventDays));
+        }
+
+        List<DayAccumulator> orderedCombos = comboAccumulators.values().stream()
+                .sorted(Comparator.comparingInt((DayAccumulator a) -> a.days.size())
+                        .thenComparing((a, b) -> compareDayLists(a.days, b.days, dayIndexById)))
+                .collect(Collectors.toList());
+
+        List<PassStatsResponse.DayCombinationStats> dayCombinationStats = orderedCombos.stream()
+                .map(acc -> acc.toCombinationStats(sortedEventDays.size(), orderedCategories))
+                .collect(Collectors.toList());
+
+        List<PassStatsResponse.EventDayStats> dayStatsList = sortedEventDays.stream()
+                .map(d -> {
+                    DayAccumulator acc = dayAccumulators.get(d.getId());
+                    long dayCheckIns = checkInsByDayId.getOrDefault(d.getId(), 0L);
+                    return acc.toEventDayStats(d, dayCheckIns, orderedCategories);
+                })
+                .collect(Collectors.toList());
+
+        for (PassStatsResponse.CategoryStats cs : orderedCategories) {
+            List<PassStatsResponse.CategoryDayCombinationStats> catCombos = orderedCombos.stream()
+                    .map(acc -> acc.toCategoryComboStats(cs, sortedEventDays.size()))
+                    .collect(Collectors.toList());
+            cs.setDayCombinations(catCombos);
+        }
+
+        List<PassStatsResponse.CategoryStats> categoriesList = new ArrayList<>(orderedCategories);
 
         long goodiesProvided = checkInRepository.countGoodiesProvidedByEventId(eventId);
         long goodiesNotProvided = Math.max(0, checkedIn - goodiesProvided);
@@ -298,7 +387,249 @@ public class BulkPassService {
                 .goodiesNotProvidedCount(goodiesNotProvided)
                 .categoryStats(categoryStats)
                 .categories(categoriesList)
+                .dayStats(dayStatsList)
+                .dayCombinationStats(dayCombinationStats)
                 .build();
+    }
+
+    private void registerCategoryAliases(
+            Map<String, PassStatsResponse.CategoryStats> categoryStats,
+            PassStatsResponse.CategoryStats cs,
+            String code,
+            String name,
+            UUID catId,
+            UUID epcId) {
+        categoryStats.put(code.toUpperCase(), cs);
+        categoryStats.put(code, cs);
+        if (name != null) {
+            categoryStats.put(name.toUpperCase(), cs);
+        }
+        String cleanCode = code.replaceAll("[^A-Za-z0-9]", "").toUpperCase();
+        if (!cleanCode.isEmpty()) {
+            categoryStats.put(cleanCode, cs);
+        }
+        if (catId != null) {
+            categoryStats.put(catId.toString(), cs);
+        }
+        if (epcId != null) {
+            categoryStats.put(epcId.toString(), cs);
+        }
+    }
+
+    private PassStatsResponse.CategoryStats resolveOrCreateCategoryStats(
+            Map<String, PassStatsResponse.CategoryStats> categoryStats,
+            List<PassStatsResponse.CategoryStats> orderedCategories,
+            String catRaw,
+            String pcCode,
+            UUID pcId,
+            UUID epcId) {
+        PassStatsResponse.CategoryStats cs = null;
+        if (epcId != null) cs = categoryStats.get(epcId.toString());
+        if (cs == null && pcId != null) cs = categoryStats.get(pcId.toString());
+        if (cs == null && pcCode != null) cs = categoryStats.get(pcCode.toUpperCase());
+        if (cs == null && catRaw != null) cs = categoryStats.get(catRaw.toUpperCase());
+        if (cs == null && catRaw != null) {
+            String clean = catRaw.replaceAll("[^A-Za-z0-9]", "").toUpperCase();
+            cs = categoryStats.get(clean);
+        }
+
+        if (cs == null) {
+            String finalCode = pcCode != null ? pcCode : (catRaw != null ? catRaw : "OTHER");
+            cs = PassStatsResponse.CategoryStats.builder()
+                    .categoryCode(finalCode)
+                    .categoryName(finalCode)
+                    .total(0)
+                    .available(0)
+                    .activated(0)
+                    .revoked(0)
+                    .build();
+            orderedCategories.add(cs);
+            categoryStats.put(finalCode.toUpperCase(), cs);
+            String clean = finalCode.replaceAll("[^A-Za-z0-9]", "").toUpperCase();
+            if (!clean.isEmpty()) {
+                categoryStats.put(clean, cs);
+            }
+        }
+        return cs;
+    }
+
+    private static void incrementCategoryCounts(PassStatsResponse.CategoryStats cs, PassStatus st, long delta) {
+        cs.setTotal(cs.getTotal() + delta);
+        if (st == PassStatus.ACTIVATED) {
+            cs.setActivated(cs.getActivated() + delta);
+        } else if (st == PassStatus.NOT_ACTIVATED) {
+            cs.setAvailable(cs.getAvailable() + delta);
+        } else if (st == PassStatus.REVOKED) {
+            cs.setRevoked(cs.getRevoked() + delta);
+        }
+    }
+
+    private static List<List<EventDay>> generateAllDayCombinations(List<EventDay> days) {
+        int n = days.size();
+        int totalMasks = 1 << n;
+        List<List<EventDay>> combos = new ArrayList<>(totalMasks - 1);
+        for (int mask = 1; mask < totalMasks; mask++) {
+            List<EventDay> subset = new ArrayList<>();
+            for (int bit = 0; bit < n; bit++) {
+                if ((mask & (1 << bit)) != 0) {
+                    subset.add(days.get(bit));
+                }
+            }
+            combos.add(subset);
+        }
+        return combos;
+    }
+
+    private static String buildCombinationKey(List<EventDay> days) {
+        return days.stream()
+                .map(d -> d.getId().toString())
+                .collect(Collectors.joining("|"));
+    }
+
+    private static int compareDayLists(List<EventDay> a, List<EventDay> b, Map<UUID, Integer> dayIndexById) {
+        int min = Math.min(a.size(), b.size());
+        for (int i = 0; i < min; i++) {
+            int idxA = dayIndexById.getOrDefault(a.get(i).getId(), Integer.MAX_VALUE);
+            int idxB = dayIndexById.getOrDefault(b.get(i).getId(), Integer.MAX_VALUE);
+            if (idxA != idxB) {
+                return Integer.compare(idxA, idxB);
+            }
+        }
+        return Integer.compare(a.size(), b.size());
+    }
+
+    private static String buildCombinationLabel(List<EventDay> comboDays, int totalEventDays) {
+        if (comboDays.isEmpty()) {
+            return "No Days";
+        }
+        if (totalEventDays == 1) {
+            return "Day " + comboDays.get(0).getDayNumber();
+        }
+        if (comboDays.size() == 1) {
+            return "Day " + comboDays.get(0).getDayNumber() + " Only";
+        }
+        if (comboDays.size() == totalEventDays) {
+            if (totalEventDays == 2) {
+                return "Both Days (Day " + comboDays.get(0).getDayNumber() + " & Day " + comboDays.get(1).getDayNumber() + ")";
+            }
+            return "All " + totalEventDays + " Days";
+        }
+        List<String> labels = comboDays.stream()
+                .map(d -> "Day " + d.getDayNumber())
+                .collect(Collectors.toList());
+        if (labels.size() == 2) {
+            return labels.get(0) + " & " + labels.get(1);
+        }
+        return String.join(", ", labels.subList(0, labels.size() - 1)) + " & " + labels.get(labels.size() - 1);
+    }
+
+    private static final class DayAccumulator {
+        private final List<EventDay> days;
+        private long total;
+        private long available;
+        private long activated;
+        private long revoked;
+        private final Map<PassStatsResponse.CategoryStats, PassStatsResponse.CategoryStats> perCategory =
+                new java.util.IdentityHashMap<>();
+
+        private DayAccumulator(List<EventDay> days) {
+            this.days = days;
+        }
+
+        private void record(PassStatsResponse.CategoryStats masterCat, PassStatus st) {
+            total++;
+            if (st == PassStatus.ACTIVATED) {
+                activated++;
+            } else if (st == PassStatus.NOT_ACTIVATED) {
+                available++;
+            } else if (st == PassStatus.REVOKED) {
+                revoked++;
+            }
+
+            PassStatsResponse.CategoryStats catAcc = perCategory.computeIfAbsent(masterCat, k ->
+                    PassStatsResponse.CategoryStats.builder()
+                            .categoryId(k.getCategoryId())
+                            .categoryCode(k.getCategoryCode())
+                            .categoryName(k.getCategoryName())
+                            .total(0)
+                            .available(0)
+                            .activated(0)
+                            .revoked(0)
+                            .build());
+            incrementCategoryCounts(catAcc, st, 1);
+        }
+
+        private List<PassStatsResponse.CategoryStats> buildCategoryList(List<PassStatsResponse.CategoryStats> orderedMasters) {
+            List<PassStatsResponse.CategoryStats> list = new ArrayList<>();
+            for (PassStatsResponse.CategoryStats master : orderedMasters) {
+                PassStatsResponse.CategoryStats acc = perCategory.get(master);
+                if (acc != null && acc.getTotal() > 0) {
+                    list.add(acc);
+                }
+            }
+            return list;
+        }
+
+        private PassStatsResponse.EventDayStats toEventDayStats(
+                EventDay day, long checkedInCount, List<PassStatsResponse.CategoryStats> orderedMasters) {
+            List<java.time.LocalDate> singleDate = day.getEventDate() != null
+                    ? List.of(day.getEventDate()) : Collections.emptyList();
+            return PassStatsResponse.EventDayStats.builder()
+                    .dayId(day.getId())
+                    .dayNumber(day.getDayNumber())
+                    .eventDate(day.getEventDate())
+                    .formattedDate(singleDate.isEmpty() ? "" : PassDateFormatter.formatDates(singleDate))
+                    .label(day.getLabel())
+                    .total(total)
+                    .available(available)
+                    .activated(activated)
+                    .revoked(revoked)
+                    .checkedInCount(checkedInCount)
+                    .categories(buildCategoryList(orderedMasters))
+                    .build();
+        }
+
+        private PassStatsResponse.DayCombinationStats toCombinationStats(
+                int totalEventDays, List<PassStatsResponse.CategoryStats> orderedMasters) {
+            List<java.time.LocalDate> dates = PassDateFormatter.extractSortedDates(days);
+            String dateLabel = dates.isEmpty() ? "" : PassDateFormatter.formatDates(dates);
+            return PassStatsResponse.DayCombinationStats.builder()
+                    .combinationKey(buildCombinationKey(days))
+                    .label(buildCombinationLabel(days, totalEventDays))
+                    .dateLabel(dateLabel)
+                    .dayIds(days.stream().map(EventDay::getId).collect(Collectors.toList()))
+                    .dayNumbers(days.stream().map(EventDay::getDayNumber).collect(Collectors.toList()))
+                    .eventDates(dates)
+                    .dayCount(days.size())
+                    .allDays(days.size() == totalEventDays)
+                    .total(total)
+                    .available(available)
+                    .activated(activated)
+                    .revoked(revoked)
+                    .categories(buildCategoryList(orderedMasters))
+                    .build();
+        }
+
+        private PassStatsResponse.CategoryDayCombinationStats toCategoryComboStats(
+                PassStatsResponse.CategoryStats masterCat, int totalEventDays) {
+            PassStatsResponse.CategoryStats acc = perCategory.get(masterCat);
+            List<java.time.LocalDate> dates = PassDateFormatter.extractSortedDates(days);
+            String dateLabel = dates.isEmpty() ? "" : PassDateFormatter.formatDates(dates);
+            return PassStatsResponse.CategoryDayCombinationStats.builder()
+                    .combinationKey(buildCombinationKey(days))
+                    .label(buildCombinationLabel(days, totalEventDays))
+                    .dateLabel(dateLabel)
+                    .dayIds(days.stream().map(EventDay::getId).collect(Collectors.toList()))
+                    .dayNumbers(days.stream().map(EventDay::getDayNumber).collect(Collectors.toList()))
+                    .eventDates(dates)
+                    .dayCount(days.size())
+                    .allDays(days.size() == totalEventDays)
+                    .total(acc != null ? acc.getTotal() : 0)
+                    .available(acc != null ? acc.getAvailable() : 0)
+                    .activated(acc != null ? acc.getActivated() : 0)
+                    .revoked(acc != null ? acc.getRevoked() : 0)
+                    .build();
+        }
     }
 
     @PreAuthorize("hasAuthority('PASS_VIEW')")

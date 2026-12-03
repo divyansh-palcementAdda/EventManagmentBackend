@@ -3,6 +3,7 @@ package com.app.eventmanagmentsystem;
 import com.app.eventmanagmentsystem.exceptions.InvalidRequestException;
 import com.app.eventmanagmentsystem.model.Attendee;
 import com.app.eventmanagmentsystem.model.Event;
+import com.app.eventmanagmentsystem.model.EventDay;
 import com.app.eventmanagmentsystem.model.EventPass;
 import com.app.eventmanagmentsystem.model.enums.ActivationPolicy;
 import com.app.eventmanagmentsystem.model.enums.CheckInPolicy;
@@ -11,9 +12,11 @@ import com.app.eventmanagmentsystem.model.enums.PassStatus;
 import com.app.eventmanagmentsystem.payload.pass.*;
 import com.app.eventmanagmentsystem.repository.AttendeeRepository;
 import com.app.eventmanagmentsystem.repository.EmailOutboxRepository;
+import com.app.eventmanagmentsystem.repository.EventDayRepository;
 import com.app.eventmanagmentsystem.repository.EventPassRepository;
 import com.app.eventmanagmentsystem.repository.EventRepository;
 import com.app.eventmanagmentsystem.service.impl.BulkPassService;
+import com.app.eventmanagmentsystem.service.impl.PassGenerationService;
 import org.apache.poi.ss.usermodel.Row;
 import org.apache.poi.ss.usermodel.Sheet;
 import org.apache.poi.ss.usermodel.Workbook;
@@ -31,8 +34,11 @@ import org.springframework.transaction.annotation.Transactional;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -66,6 +72,12 @@ class BulkPassServiceTest {
 
     @Autowired
     private BulkPassService bulkPassService;
+
+    @Autowired
+    private EventDayRepository eventDayRepository;
+
+    @Autowired
+    private PassGenerationService passGenerationService;
 
     private Event testEvent;
     private List<EventPass> testPasses;
@@ -142,6 +154,127 @@ class BulkPassServiceTest {
         assertThat(stats.getActivatedPasses()).isEqualTo(1);
         assertThat(stats.getRevokedPasses()).isEqualTo(1);
         assertThat(stats.getAvailablePasses()).isEqualTo(3);
+    }
+
+    @Test
+    @WithMockUser(authorities = {"PASS_VIEW"})
+    @DisplayName("getPassStats computes dynamic per-day, all day-combination permutations, and category-wise breakdowns")
+    void testGetPassStatsDayCombinationsAndCategories() {
+        Event multiEvent = new Event();
+        multiEvent.setName("Multi-Day Breakdown Fest");
+        multiEvent.setEventCode("MD26");
+        multiEvent.setPassSeriesCode("S1");
+        multiEvent.setStatus(EventStatus.ACTIVE);
+        multiEvent.setStartsAt(Instant.now().plusSeconds(86400));
+        multiEvent.setEndsAt(Instant.now().plusSeconds(259200));
+        multiEvent.setMaximumPasses(200);
+        multiEvent.setCheckInPolicy(CheckInPolicy.MULTI_ENTRY);
+        multiEvent.setActivationPolicy(ActivationPolicy.SELF_SERVICE);
+        multiEvent = eventRepository.save(multiEvent);
+
+        EventDay day1 = eventDayRepository.save(new EventDay(multiEvent, 1, LocalDate.of(2026, 12, 3), "Day 1"));
+        EventDay day2 = eventDayRepository.save(new EventDay(multiEvent, 2, LocalDate.of(2026, 12, 4), "Day 2"));
+
+        // Create 10 passes matching user's scaled example:
+        // Day 1 Only = 3 (2 STUDENT [1 ACTIVATED, 1 NOT_ACTIVATED], 1 VIP [1 ACTIVATED])
+        // Day 2 Only = 5 (3 STUDENT [1 ACTIVATED, 2 NOT_ACTIVATED], 2 VIP [1 ACTIVATED, 1 NOT_ACTIVATED])
+        // Both Days = 2 (1 STUDENT [ACTIVATED], 1 VIP [NOT_ACTIVATED with empty validDays defaulting to All Days])
+        int seq = 1;
+        createDayPass(multiEvent, seq++, "STUDENT", PassStatus.ACTIVATED, Set.of(day1));
+        createDayPass(multiEvent, seq++, "STUDENT", PassStatus.NOT_ACTIVATED, Set.of(day1));
+        createDayPass(multiEvent, seq++, "VIP", PassStatus.ACTIVATED, Set.of(day1));
+
+        createDayPass(multiEvent, seq++, "STUDENT", PassStatus.ACTIVATED, Set.of(day2));
+        createDayPass(multiEvent, seq++, "STUDENT", PassStatus.NOT_ACTIVATED, Set.of(day2));
+        createDayPass(multiEvent, seq++, "STUDENT", PassStatus.NOT_ACTIVATED, Set.of(day2));
+        createDayPass(multiEvent, seq++, "VIP", PassStatus.ACTIVATED, Set.of(day2));
+        createDayPass(multiEvent, seq++, "VIP", PassStatus.NOT_ACTIVATED, Set.of(day2));
+
+        createDayPass(multiEvent, seq++, "STUDENT", PassStatus.ACTIVATED, Set.of(day1, day2));
+        createDayPass(multiEvent, seq++, "VIP", PassStatus.NOT_ACTIVATED, Set.of());
+
+        PassStatsResponse stats = bulkPassService.getPassStats(multiEvent.getId());
+
+        assertThat(stats.getTotalPasses()).isEqualTo(10);
+        assertThat(stats.getActivatedPasses()).isEqualTo(5);
+        assertThat(stats.getAvailablePasses()).isEqualTo(5);
+
+        // Expect 2^2 - 1 = 3 combinations: Day 1 Only, Day 2 Only, Both Days
+        assertThat(stats.getDayCombinationStats()).hasSize(3);
+        PassStatsResponse.DayCombinationStats d1Only = stats.getDayCombinationStats().get(0);
+        PassStatsResponse.DayCombinationStats d2Only = stats.getDayCombinationStats().get(1);
+        PassStatsResponse.DayCombinationStats bothDays = stats.getDayCombinationStats().get(2);
+
+        assertThat(d1Only.getLabel()).isEqualTo("Day 1 Only");
+        assertThat(d1Only.getDateLabel()).contains("3rd December, 2026");
+        assertThat(d1Only.getTotal()).isEqualTo(3);
+        assertThat(d1Only.getActivated()).isEqualTo(2);
+        assertThat(d1Only.getAvailable()).isEqualTo(1);
+        assertThat(d1Only.getCategories()).hasSize(2);
+
+        assertThat(d2Only.getLabel()).isEqualTo("Day 2 Only");
+        assertThat(d2Only.getDateLabel()).contains("4th December, 2026");
+        assertThat(d2Only.getTotal()).isEqualTo(5);
+        assertThat(d2Only.getActivated()).isEqualTo(2);
+        assertThat(d2Only.getAvailable()).isEqualTo(3);
+
+        assertThat(bothDays.isAllDays()).isTrue();
+        assertThat(bothDays.getDateLabel()).contains("3rd – 4th December, 2026");
+        assertThat(bothDays.getTotal()).isEqualTo(2);
+        assertThat(bothDays.getActivated()).isEqualTo(1);
+        assertThat(bothDays.getAvailable()).isEqualTo(1);
+
+        // Sum invariant across combinations
+        long sumTotal = stats.getDayCombinationStats().stream().mapToLong(PassStatsResponse.DayCombinationStats::getTotal).sum();
+        long sumActive = stats.getDayCombinationStats().stream().mapToLong(PassStatsResponse.DayCombinationStats::getActivated).sum();
+        assertThat(sumTotal).isEqualTo(stats.getTotalPasses());
+        assertThat(sumActive).isEqualTo(stats.getActivatedPasses());
+
+        // Per-event-date validity counts (Day 1 = 3+2 = 5, Day 2 = 5+2 = 7)
+        assertThat(stats.getDayStats()).hasSize(2);
+        assertThat(stats.getDayStats().get(0).getTotal()).isEqualTo(5);
+        assertThat(stats.getDayStats().get(0).getActivated()).isEqualTo(3);
+        assertThat(stats.getDayStats().get(1).getTotal()).isEqualTo(7);
+        assertThat(stats.getDayStats().get(1).getActivated()).isEqualTo(3);
+
+        // Per-category day combinations
+        PassStatsResponse.CategoryStats studentCat = stats.getCategoryStats().get("STUDENT");
+        assertThat(studentCat.getTotal()).isEqualTo(6);
+        assertThat(studentCat.getDayCombinations()).hasSize(3);
+        assertThat(studentCat.getDayCombinations().get(0).getTotal()).isEqualTo(2); // Day 1 Only
+        assertThat(studentCat.getDayCombinations().get(1).getTotal()).isEqualTo(3); // Day 2 Only
+        assertThat(studentCat.getDayCombinations().get(2).getTotal()).isEqualTo(1); // Both Days
+
+        // Exact day combination table filtering returns exact partitions
+        var pageD1 = passGenerationService.searchPassesByEvent(
+                multiEvent.getId(), null, null, null, null, null,
+                List.of(day1.getId()), null, null,
+                org.springframework.data.domain.PageRequest.of(0, 20));
+        assertThat(pageD1.getTotalElements()).isEqualTo(3);
+
+        var pageBoth = passGenerationService.searchPassesByEvent(
+                multiEvent.getId(), null, null, null, null, null,
+                List.of(day1.getId(), day2.getId()), null, null,
+                org.springframework.data.domain.PageRequest.of(0, 20));
+        assertThat(pageBoth.getTotalElements()).isEqualTo(2);
+
+        // Dynamic 3-day check -> 2^3 - 1 = 7 combinations generated automatically
+        eventDayRepository.save(new EventDay(multiEvent, 3, LocalDate.of(2026, 12, 5), "Day 3"));
+        PassStatsResponse threeDayStats = bulkPassService.getPassStats(multiEvent.getId());
+        assertThat(threeDayStats.getDayCombinationStats()).hasSize(7);
+    }
+
+    private EventPass createDayPass(Event ev, int seq, String category, PassStatus status, Set<EventDay> days) {
+        EventPass p = new EventPass();
+        p.setEvent(ev);
+        p.setPassNumber(String.format("%s-%s-%04d", ev.getEventCode(), ev.getPassSeriesCode(), seq));
+        p.setSequenceNumber((long) seq);
+        p.setTokenHash("hash" + seq + UUID.randomUUID().toString().replace("-", ""));
+        p.setCategory(category);
+        p.setStatus(status);
+        p.setGeneratedAt(Instant.now());
+        p.setValidDays(new HashSet<>(days));
+        return eventPassRepository.save(p);
     }
 
     @Test

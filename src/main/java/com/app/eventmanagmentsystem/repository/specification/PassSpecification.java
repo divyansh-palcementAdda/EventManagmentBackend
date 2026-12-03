@@ -38,6 +38,22 @@ public class PassSpecification {
             EventDay eventDay,
             String checkInStatus,
             Collection<UUID> checkedInPassIds) {
+        return filterPasses(eventId, search, status, categoryCode, fromSequence, toSequence, eventDay, null, 0,
+                checkInStatus, checkedInPassIds);
+    }
+
+    public static Specification<EventPass> filterPasses(
+            UUID eventId,
+            String search,
+            PassStatus status,
+            String categoryCode,
+            Long fromSequence,
+            Long toSequence,
+            EventDay eventDay,
+            List<EventDay> exactDays,
+            int totalEventDaysCount,
+            String checkInStatus,
+            Collection<UUID> checkedInPassIds) {
 
         return (Root<EventPass> root, CriteriaQuery<?> query, CriteriaBuilder cb) -> {
             List<Predicate> predicates = new ArrayList<>();
@@ -90,8 +106,20 @@ public class PassSpecification {
                 predicates.add(cb.lessThanOrEqualTo(root.get("sequenceNumber"), toSequence));
             }
 
-            // 5. Specific Event Day filter
-            if (eventDay != null) {
+            // 5. Specific Event Day or Exact Day Combination filter
+            if (exactDays != null && !exactDays.isEmpty()) {
+                List<Predicate> allMembers = new ArrayList<>(exactDays.size() + 1);
+                allMembers.add(cb.equal(cb.size(root.get("validDays")), exactDays.size()));
+                for (EventDay d : exactDays) {
+                    allMembers.add(cb.isMember(d, root.get("validDays")));
+                }
+                Predicate exactSetMatch = cb.and(allMembers.toArray(new Predicate[0]));
+                if (totalEventDaysCount > 0 && exactDays.size() == totalEventDaysCount) {
+                    predicates.add(cb.or(exactSetMatch, cb.isEmpty(root.get("validDays"))));
+                } else {
+                    predicates.add(exactSetMatch);
+                }
+            } else if (eventDay != null) {
                 Predicate inValidDays = cb.isMember(eventDay, root.get("validDays"));
                 Predicate emptyValidDays = cb.isEmpty(root.get("validDays"));
                 predicates.add(cb.or(inValidDays, emptyValidDays));

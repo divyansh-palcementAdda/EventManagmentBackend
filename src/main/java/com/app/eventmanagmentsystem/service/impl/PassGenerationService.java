@@ -276,6 +276,23 @@ public class PassGenerationService {
             Long fromSequence,
             Long toSequence,
             Pageable pageable) {
+        return searchPassesByEvent(eventId, search, status, categoryCode, checkInStatus, eventDayId,
+                null, fromSequence, toSequence, pageable);
+    }
+
+    @PreAuthorize("hasAuthority('PASS_VIEW')")
+    @Transactional(readOnly = true)
+    public Page<PassResponse> searchPassesByEvent(
+            UUID eventId,
+            String search,
+            PassStatus status,
+            String categoryCode,
+            String checkInStatus,
+            UUID eventDayId,
+            List<UUID> exactDayIds,
+            Long fromSequence,
+            Long toSequence,
+            Pageable pageable) {
 
         if (!eventRepository.existsById(eventId)) {
             throw new ResourceNotFoundException("Event", eventId.toString());
@@ -287,13 +304,28 @@ public class PassGenerationService {
                     .orElseThrow(() -> new ResourceNotFoundException("EventDay", eventDayId.toString()));
         }
 
+        List<EventDay> exactDays = null;
+        int totalEventDaysCount = 0;
+        if (exactDayIds != null && !exactDayIds.isEmpty()) {
+            List<EventDay> allEventDays = eventDayRepository.findByEventIdOrderByDayNumberAsc(eventId);
+            totalEventDaysCount = allEventDays.size();
+            Set<UUID> targetSet = new HashSet<>(exactDayIds);
+            exactDays = allEventDays.stream()
+                    .filter(d -> targetSet.contains(d.getId()))
+                    .collect(Collectors.toList());
+            if (exactDays.size() != targetSet.size()) {
+                throw new InvalidRequestException("One or more specified event day IDs do not belong to event.");
+            }
+        }
+
         Set<UUID> checkedInPassIds = null;
         if (checkInStatus != null && !checkInStatus.isBlank() && !"ALL".equalsIgnoreCase(checkInStatus)) {
             checkedInPassIds = checkInRepository.findCheckedInPassIdsByEventId(eventId);
         }
 
         Specification<EventPass> spec = PassSpecification.filterPasses(
-                eventId, search, status, categoryCode, fromSequence, toSequence, eventDay, checkInStatus, checkedInPassIds);
+                eventId, search, status, categoryCode, fromSequence, toSequence, eventDay, exactDays, totalEventDaysCount,
+                checkInStatus, checkedInPassIds);
 
         Page<EventPass> page = passRepository.findAll(spec, pageable);
 
