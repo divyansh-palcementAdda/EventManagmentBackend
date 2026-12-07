@@ -28,15 +28,30 @@ public interface EventPassRepository extends JpaRepository<EventPass, UUID>, Jpa
      * Pessimistic write lock — used during activation to prevent concurrent state changes.
      */
     @Lock(LockModeType.PESSIMISTIC_WRITE)
-    @Query("SELECT p FROM EventPass p WHERE p.tokenHash = :tokenHash")
+    @Query("SELECT p FROM EventPass p " +
+           "LEFT JOIN FETCH p.event " +
+           "LEFT JOIN FETCH p.passCategory " +
+           "LEFT JOIN FETCH p.eventCategory ec " +
+           "LEFT JOIN FETCH ec.category " +
+           "WHERE p.tokenHash = :tokenHash")
     Optional<EventPass> findByTokenHashForUpdate(@Param("tokenHash") String tokenHash);
 
     @Lock(LockModeType.PESSIMISTIC_WRITE)
-    @Query("SELECT p FROM EventPass p WHERE p.passNumber = :passNumber")
+    @Query("SELECT p FROM EventPass p " +
+           "LEFT JOIN FETCH p.event " +
+           "LEFT JOIN FETCH p.passCategory " +
+           "LEFT JOIN FETCH p.eventCategory ec " +
+           "LEFT JOIN FETCH ec.category " +
+           "WHERE p.passNumber = :passNumber")
     Optional<EventPass> findByPassNumberForUpdate(@Param("passNumber") String passNumber);
 
     @Lock(LockModeType.PESSIMISTIC_WRITE)
-    @Query("SELECT p FROM EventPass p WHERE p.id = :id")
+    @Query("SELECT p FROM EventPass p " +
+           "LEFT JOIN FETCH p.event " +
+           "LEFT JOIN FETCH p.passCategory " +
+           "LEFT JOIN FETCH p.eventCategory ec " +
+           "LEFT JOIN FETCH ec.category " +
+           "WHERE p.id = :id")
     Optional<EventPass> findByIdForUpdate(@Param("id") UUID id);
 
     @Query("SELECT p FROM EventPass p LEFT JOIN FETCH p.event LEFT JOIN FETCH p.validDays WHERE p.id = :id")
@@ -52,7 +67,12 @@ public interface EventPassRepository extends JpaRepository<EventPass, UUID>, Jpa
     Optional<EventPass> findByUniqueCode(String uniqueCode);
 
     @Lock(LockModeType.PESSIMISTIC_WRITE)
-    @Query("SELECT p FROM EventPass p WHERE p.uniqueCode = :uniqueCode")
+    @Query("SELECT p FROM EventPass p " +
+           "LEFT JOIN FETCH p.event " +
+           "LEFT JOIN FETCH p.passCategory " +
+           "LEFT JOIN FETCH p.eventCategory ec " +
+           "LEFT JOIN FETCH ec.category " +
+           "WHERE p.uniqueCode = :uniqueCode")
     Optional<EventPass> findByUniqueCodeForUpdate(@Param("uniqueCode") String uniqueCode);
 
     boolean existsByTokenHash(String tokenHash);

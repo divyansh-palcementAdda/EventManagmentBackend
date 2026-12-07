@@ -4,6 +4,7 @@ import com.app.eventmanagmentsystem.exceptions.DuplicateResourceException;
 import com.app.eventmanagmentsystem.exceptions.InvalidRequestException;
 import com.app.eventmanagmentsystem.exceptions.ResourceNotFoundException;
 import com.app.eventmanagmentsystem.model.Attendee;
+import com.app.eventmanagmentsystem.model.AttendeeRegistrationAnswer;
 import com.app.eventmanagmentsystem.model.CheckIn;
 import com.app.eventmanagmentsystem.model.Event;
 import com.app.eventmanagmentsystem.model.EventPass;
@@ -11,6 +12,8 @@ import com.app.eventmanagmentsystem.model.enums.AuditOutcome;
 import com.app.eventmanagmentsystem.model.enums.EventStatus;
 import com.app.eventmanagmentsystem.model.enums.RegistrationStatus;
 import com.app.eventmanagmentsystem.payload.attendee.*;
+import com.app.eventmanagmentsystem.payload.category.FormFieldDto;
+import com.app.eventmanagmentsystem.repository.AttendeeRegistrationAnswerRepository;
 import com.app.eventmanagmentsystem.repository.AttendeeRepository;
 import com.app.eventmanagmentsystem.repository.CheckInRepository;
 import com.app.eventmanagmentsystem.repository.EventPassRepository;
@@ -43,6 +46,8 @@ public class AttendeeService {
     private final EventRepository eventRepository;
     private final EventPassRepository passRepository;
     private final CheckInRepository checkInRepository;
+    private final AttendeeRegistrationAnswerRepository attendeeRegistrationAnswerRepository;
+    private final FormBuilderService formBuilderService;
     private final AuditLogService auditLogService;
 
     private static final Set<String> ALLOWED_SORT_FIELDS = Set.of(
@@ -137,7 +142,12 @@ public class AttendeeService {
         List<CheckIn> checkIns = passOpt.map(p -> checkInRepository.findByPassId(p.getId()))
                 .orElse(Collections.emptyList());
 
-        return toResponse(attendee, passOpt.orElse(null), checkIns);
+        List<AttendeeRegistrationAnswer> answers = attendeeRegistrationAnswerRepository.findByAttendeeIdWithFormVersion(id);
+        if (answers.isEmpty() && passOpt.isPresent()) {
+            answers = attendeeRegistrationAnswerRepository.findByPassIdWithFormVersion(passOpt.get().getId());
+        }
+
+        return toResponse(attendee, passOpt.orElse(null), checkIns, answers, new HashMap<>());
     }
 
     @PreAuthorize("hasAuthority('ATTENDEE_CREATE') or hasAuthority('EVENT_UPDATE')")
@@ -214,8 +224,12 @@ public class AttendeeService {
         Optional<EventPass> passOpt = passRepository.findByAttendeeId(id);
         List<CheckIn> checkIns = passOpt.map(p -> checkInRepository.findByPassId(p.getId()))
                 .orElse(Collections.emptyList());
+        List<AttendeeRegistrationAnswer> answers = attendeeRegistrationAnswerRepository.findByAttendeeIdWithFormVersion(id);
+        if (answers.isEmpty() && passOpt.isPresent()) {
+            answers = attendeeRegistrationAnswerRepository.findByPassIdWithFormVersion(passOpt.get().getId());
+        }
 
-        return toResponse(updated, passOpt.orElse(null), checkIns);
+        return toResponse(updated, passOpt.orElse(null), checkIns, answers, new HashMap<>());
     }
 
     @PreAuthorize("hasAuthority('ATTENDEE_DELETE') or hasAuthority('EVENT_UPDATE')")
@@ -271,6 +285,30 @@ public class AttendeeService {
             return Collections.emptyList();
         }
 
+        return enrichAttendeeList(attendees);
+    }
+
+    private Page<AttendeeResponse> enrichAttendeePage(Page<Attendee> attendeesPage) {
+        List<Attendee> content = attendeesPage.getContent();
+        if (content.isEmpty()) {
+            return attendeesPage.map(a -> toResponse(a, null, Collections.emptyList()));
+        }
+
+        AttendeeBatchContext ctx = loadBatchContext(content);
+        return attendeesPage.map(a -> buildEnrichedResponse(a, ctx));
+    }
+
+    private List<AttendeeResponse> enrichAttendeeList(List<Attendee> attendees) {
+        if (attendees.isEmpty()) {
+            return Collections.emptyList();
+        }
+        AttendeeBatchContext ctx = loadBatchContext(attendees);
+        return attendees.stream()
+                .map(a -> buildEnrichedResponse(a, ctx))
+                .collect(Collectors.toList());
+    }
+
+    private AttendeeBatchContext loadBatchContext(List<Attendee> attendees) {
         List<UUID> attendeeIds = attendees.stream().map(Attendee::getId).collect(Collectors.toList());
         List<EventPass> passes = passRepository.findByAttendeeIdIn(attendeeIds);
         Map<UUID, EventPass> passByAttendeeId = passes.stream()
@@ -282,38 +320,38 @@ public class AttendeeService {
                 checkInRepository.findByPassIdIn(passIds).stream()
                         .collect(Collectors.groupingBy(c -> c.getPass().getId()));
 
-        return attendees.stream().map(a -> {
-            EventPass pass = passByAttendeeId.get(a.getId());
-            List<CheckIn> checkIns = pass != null ? checkInsByPassId.getOrDefault(pass.getId(), Collections.emptyList()) : Collections.emptyList();
-            return toResponse(a, pass, checkIns);
-        }).collect(Collectors.toList());
+        Map<UUID, List<AttendeeRegistrationAnswer>> answersByAttendeeId = attendeeIds.isEmpty() ? Collections.emptyMap() :
+                attendeeRegistrationAnswerRepository.findByAttendeeIdIn(attendeeIds).stream()
+                        .filter(ans -> ans.getAttendee() != null)
+                        .collect(Collectors.groupingBy(ans -> ans.getAttendee().getId()));
+
+        return new AttendeeBatchContext(passByAttendeeId, checkInsByPassId, answersByAttendeeId, new HashMap<>());
     }
 
-    private Page<AttendeeResponse> enrichAttendeePage(Page<Attendee> attendeesPage) {
-        List<Attendee> content = attendeesPage.getContent();
-        if (content.isEmpty()) {
-            return attendeesPage.map(a -> toResponse(a, null, Collections.emptyList()));
-        }
-
-        List<UUID> attendeeIds = content.stream().map(Attendee::getId).collect(Collectors.toList());
-        List<EventPass> passes = passRepository.findByAttendeeIdIn(attendeeIds);
-        Map<UUID, EventPass> passByAttendeeId = passes.stream()
-                .filter(p -> p.getAttendee() != null)
-                .collect(Collectors.toMap(p -> p.getAttendee().getId(), Function.identity(), (p1, p2) -> p1));
-
-        List<UUID> passIds = passes.stream().map(EventPass::getId).collect(Collectors.toList());
-        Map<UUID, List<CheckIn>> checkInsByPassId = passIds.isEmpty() ? Collections.emptyMap() :
-                checkInRepository.findByPassIdIn(passIds).stream()
-                        .collect(Collectors.groupingBy(c -> c.getPass().getId()));
-
-        return attendeesPage.map(a -> {
-            EventPass pass = passByAttendeeId.get(a.getId());
-            List<CheckIn> checkIns = pass != null ? checkInsByPassId.getOrDefault(pass.getId(), Collections.emptyList()) : Collections.emptyList();
-            return toResponse(a, pass, checkIns);
-        });
+    private AttendeeResponse buildEnrichedResponse(Attendee a, AttendeeBatchContext ctx) {
+        EventPass pass = ctx.passByAttendeeId().get(a.getId());
+        List<CheckIn> checkIns = pass != null ? ctx.checkInsByPassId().getOrDefault(pass.getId(), Collections.emptyList()) : Collections.emptyList();
+        List<AttendeeRegistrationAnswer> answers = ctx.answersByAttendeeId().getOrDefault(a.getId(), Collections.emptyList());
+        return toResponse(a, pass, checkIns, answers, ctx.schemaCache());
     }
+
+    private record AttendeeBatchContext(
+            Map<UUID, EventPass> passByAttendeeId,
+            Map<UUID, List<CheckIn>> checkInsByPassId,
+            Map<UUID, List<AttendeeRegistrationAnswer>> answersByAttendeeId,
+            Map<UUID, List<FormFieldDto>> schemaCache
+    ) {}
 
     public AttendeeResponse toResponse(Attendee a, EventPass pass, List<CheckIn> checkIns) {
+        return toResponse(a, pass, checkIns, Collections.emptyList(), new HashMap<>());
+    }
+
+    public AttendeeResponse toResponse(
+            Attendee a,
+            EventPass pass,
+            List<CheckIn> checkIns,
+            List<AttendeeRegistrationAnswer> answers,
+            Map<UUID, List<FormFieldDto>> schemaCache) {
         boolean checkedIn = !checkIns.isEmpty();
         int checkInCount = checkIns.size();
         Instant lastCheckedIn = checkIns.stream()
@@ -360,6 +398,9 @@ public class AttendeeService {
                 .token(pass.getPassNumber())
                 .build() : null;
 
+        FormBuilderService.ResolvedAttendeeFormDetails resolved =
+                formBuilderService.resolveAttendeeFormDetails(a, pass, answers, schemaCache);
+
         return AttendeeResponse.builder()
                 .id(a.getId())
                 .eventId(a.getEvent().getId())
@@ -393,6 +434,8 @@ public class AttendeeService {
                 .event(eventSummary)
                 .linkedPass(passSummary)
                 .checkInHistory(checkInSummaries)
+                .formDetails(resolved.formDetails())
+                .dynamicAnswers(resolved.dynamicAnswers())
                 .createdAt(a.getCreatedAt())
                 .updatedAt(a.getUpdatedAt())
                 .build();

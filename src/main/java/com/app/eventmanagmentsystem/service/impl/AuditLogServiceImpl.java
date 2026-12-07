@@ -21,7 +21,7 @@ public class AuditLogServiceImpl implements AuditLogService {
     private final AuditLogRepository auditLogRepository;
 
     @Override
-    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    @Transactional(propagation = Propagation.REQUIRED)
     public void log(String action, String entityType, String entityId,
                     String eventId, AuditOutcome outcome, String requestId, String details) {
         try {

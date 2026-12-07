@@ -60,6 +60,7 @@ public class PassActivationService {
     private final AuditLogService auditLogService;
     private final WhatsAppOtpService whatsAppOtpService;
     private final WhatsAppNotificationService whatsAppNotificationService;
+    private final WhatsAppSettingsService whatsAppSettingsService;
 
     private static final Pattern EMAIL_PATTERN = Pattern.compile("^[A-Za-z0-9+_.-]+@(.+)$");
 
@@ -235,8 +236,9 @@ public class PassActivationService {
                     "This mobile number is already registered for this event. Please use the registered attendee's existing pass or contact the event organizer.");
         }
 
-        // 4. If WhatsApp OTP verification is required, validate verification token
-        if (whatsAppOtpService.isOtpRequired(event.getId())) {
+        // 4. Load WhatsApp settings once and validate OTP verification token if enabled
+        WhatsAppNotificationSettings whatsAppSettings = whatsAppSettingsService.getOrCreateSettings();
+        if (whatsAppSettings.isIntegrationEnabled() && whatsAppSettings.isOtpVerificationEnabled()) {
             boolean verified = whatsAppOtpService.validateVerificationToken(
                     rawMobile, request.getVerificationToken(), event.getId());
             if (!verified) {
@@ -312,8 +314,8 @@ public class PassActivationService {
         // Enqueue activation email
         enqueueActivationEmail(savedPass, savedAttendee);
 
-        // Enqueue WhatsApp pass activation confirmation (same transaction, independent of email)
-        whatsAppNotificationService.enqueuePassActivation(savedPass, savedAttendee);
+        // Enqueue WhatsApp pass activation confirmation (same transaction, reusing loaded settings)
+        whatsAppNotificationService.enqueuePassActivation(savedPass, savedAttendee, whatsAppSettings);
 
         auditLogService.log("PASS_ACTIVATE", "EventPass", pass.getId().toString(),
                 event.getId().toString(), AuditOutcome.SUCCESS, null,

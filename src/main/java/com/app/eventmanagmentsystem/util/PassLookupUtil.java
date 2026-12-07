@@ -160,8 +160,11 @@ public class PassLookupUtil {
         return Optional.empty();
     }
 
+    private static final Pattern HEX_64_PATTERN = Pattern.compile("^[0-9a-fA-F]{64}$");
+
     /**
      * Resolves an EventPass with PESSIMISTIC_WRITE lock for concurrency-safe mutations.
+     * Selects the likeliest unique index first based on token shape to avoid wasted SQL lock queries.
      */
     public Optional<EventPass> findPassForUpdate(String rawInput) {
         String identifier = extractIdentifier(rawInput);
@@ -169,40 +172,55 @@ public class PassLookupUtil {
             return Optional.empty();
         }
 
-        // 1. By Pass Number
-        Optional<EventPass> byPassNumber = passRepository.findByPassNumberForUpdate(identifier);
-        if (byPassNumber.isPresent()) {
-            return byPassNumber;
+        // 1. Direct UUID primary key
+        UUID uuid = parseUuidOrNull(identifier);
+        if (uuid != null) {
+            return passRepository.findByIdForUpdate(uuid);
         }
 
-        // 1b. By Unique Code
-        Optional<EventPass> byUniqueCode = passRepository.findByUniqueCodeForUpdate(identifier);
-        if (byUniqueCode.isPresent()) {
-            return byUniqueCode;
+        // 2. Direct 64-char SHA-256 hex token hash
+        if (HEX_64_PATTERN.matcher(identifier).matches()) {
+            Optional<EventPass> byDirectHash = passRepository.findByTokenHashForUpdate(identifier.toLowerCase());
+            if (byDirectHash.isPresent()) {
+                return byDirectHash;
+            }
         }
 
-        // 2. By Hashed Token
+        // 3. Pass number pattern (contains '-') -> single unique index lookup first
+        if (identifier.contains("-")) {
+            Optional<EventPass> byPassNumber = passRepository.findByPassNumberForUpdate(identifier);
+            if (byPassNumber.isPresent()) {
+                return byPassNumber;
+            }
+            String tokenHash = qrTokenUtil.hashToken(identifier);
+            Optional<EventPass> byTokenHash = passRepository.findByTokenHashForUpdate(tokenHash);
+            if (byTokenHash.isPresent()) {
+                return byTokenHash;
+            }
+            return passRepository.findByUniqueCodeForUpdate(identifier);
+        }
+
+        // 4. Short unique code (<= 16 chars)
+        if (identifier.length() <= 16) {
+            Optional<EventPass> byUniqueCode = passRepository.findByUniqueCodeForUpdate(identifier);
+            if (byUniqueCode.isPresent()) {
+                return byUniqueCode;
+            }
+        }
+
+        // 5. Raw secret token -> hash lookup first
         String tokenHash = qrTokenUtil.hashToken(identifier);
         Optional<EventPass> byTokenHash = passRepository.findByTokenHashForUpdate(tokenHash);
         if (byTokenHash.isPresent()) {
             return byTokenHash;
         }
 
-        // 3. By Direct Token Hash
-        Optional<EventPass> byDirectHash = passRepository.findByTokenHashForUpdate(identifier);
-        if (byDirectHash.isPresent()) {
-            return byDirectHash;
+        Optional<EventPass> byPassNumber = passRepository.findByPassNumberForUpdate(identifier);
+        if (byPassNumber.isPresent()) {
+            return byPassNumber;
         }
 
-        // 4. By UUID
-        try {
-            UUID uuid = UUID.fromString(identifier);
-            return passRepository.findByIdForUpdate(uuid);
-        } catch (IllegalArgumentException ignored) {
-            // Not a UUID format
-        }
-
-        return Optional.empty();
+        return passRepository.findByUniqueCodeForUpdate(identifier);
     }
 
     /**

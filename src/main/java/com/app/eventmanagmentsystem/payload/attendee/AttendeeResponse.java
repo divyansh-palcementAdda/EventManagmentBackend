@@ -56,6 +56,8 @@ public class AttendeeResponse {
     private EventSummary event;
     private LinkedPassSummary linkedPass;
     private List<CheckInSummary> checkInHistory;
+    private List<AttendeeFormDetailDto> formDetails;
+    private java.util.Map<String, String> dynamicAnswers;
 
     private Instant createdAt;
     private Instant updatedAt;

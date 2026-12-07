@@ -42,6 +42,14 @@ public class PassResponse {
     private String attendeeName;
     private String attendeeEmail;
     private String attendeeMobileNumber;
+    private String attendeeOrganization;
+    private String attendeeDesignation;
+    private String attendeeCollege;
+    private String attendeeCourse;
+    private String attendeeYearSemester;
+    private String attendeeStudentId;
+    private List<com.app.eventmanagmentsystem.payload.attendee.AttendeeFormDetailDto> formDetails;
+    private java.util.Map<String, String> dynamicAnswers;
     private boolean checkedIn;
     private Long checkInCount;
     private Instant lastCheckedInAt;

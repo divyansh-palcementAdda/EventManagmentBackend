@@ -4,6 +4,7 @@ import com.app.eventmanagmentsystem.exceptions.InvalidRequestException;
 import com.app.eventmanagmentsystem.exceptions.ResourceNotFoundException;
 import com.app.eventmanagmentsystem.model.*;
 import com.app.eventmanagmentsystem.model.enums.FieldType;
+import com.app.eventmanagmentsystem.payload.attendee.AttendeeFormDetailDto;
 import com.app.eventmanagmentsystem.payload.category.FormFieldDto;
 import com.app.eventmanagmentsystem.payload.category.FormSchemaResponse;
 import com.app.eventmanagmentsystem.payload.category.FormVersionResponse;
@@ -464,5 +465,293 @@ public class FormBuilderService {
         }
 
         return list;
+    }
+
+    /**
+     * Resolved dynamic registration form answers along with human-readable field metadata.
+     */
+    public record ResolvedAttendeeFormDetails(
+            List<AttendeeFormDetailDto> formDetails,
+            Map<String, String> dynamicAnswers
+    ) {}
+
+    /**
+     * Resolves all registration form fields filled by an attendee, combining persisted
+     * {@link AttendeeRegistrationAnswer} rows, published/draft form schema metadata for labels & order,
+     * and structured {@link Attendee} profile columns without duplicates.
+     */
+    @Transactional(readOnly = true)
+    public ResolvedAttendeeFormDetails resolveAttendeeFormDetails(
+            Attendee attendee,
+            EventPass pass,
+            List<AttendeeRegistrationAnswer> answers,
+            Map<UUID, List<FormFieldDto>> categorySchemaCache) {
+
+        List<AttendeeRegistrationAnswer> safeAnswers = answers != null ? answers : Collections.emptyList();
+        if (safeAnswers.isEmpty() && attendee == null) {
+            return new ResolvedAttendeeFormDetails(Collections.emptyList(), Collections.emptyMap());
+        }
+
+        List<FormFieldDto> schemaFields = resolveSchemaFieldsForAnswers(pass, safeAnswers, categorySchemaCache);
+
+        // Index answers by lower-cased fieldKey, preserving original case and insertion order
+        Map<String, AttendeeRegistrationAnswer> answerByLowerKey = new LinkedHashMap<>();
+        for (AttendeeRegistrationAnswer ans : safeAnswers) {
+            if (ans.getFieldKey() == null || ans.getFieldKey().isBlank()) {
+                continue;
+            }
+            String lk = ans.getFieldKey().trim().toLowerCase();
+            AttendeeRegistrationAnswer existing = answerByLowerKey.get(lk);
+            if (existing == null || ((existing.getFieldValue() == null || existing.getFieldValue().isBlank())
+                    && ans.getFieldValue() != null && !ans.getFieldValue().isBlank())) {
+                answerByLowerKey.put(lk, ans);
+            }
+        }
+
+        List<AttendeeFormDetailDto> details = new ArrayList<>();
+        Map<String, String> dynamicAnswers = new LinkedHashMap<>();
+        Set<String> consumedLowerKeys = new HashSet<>();
+
+        List<FormFieldDto> sortedSchema = schemaFields.stream()
+                .sorted(Comparator.comparingInt(FormFieldDto::getDisplayOrder))
+                .collect(Collectors.toList());
+
+        for (FormFieldDto field : sortedSchema) {
+            String origKey = field.getFieldKey() != null ? field.getFieldKey().trim() : "";
+            if (origKey.isEmpty()) {
+                continue;
+            }
+            String lk = origKey.toLowerCase();
+
+            AttendeeRegistrationAnswer matched = answerByLowerKey.get(lk);
+            String val = matched != null ? matched.getFieldValue() : null;
+            if (val == null || val.isBlank()) {
+                val = resolveAttendeeColumnByKey(attendee, lk);
+            }
+
+            // Skip redundant organization fallback when it merely mirrors college already captured
+            if ("organization".equals(lk) && matched == null && attendee != null
+                    && consumedLowerKeys.contains("college")
+                    && Objects.equals(trimToNull(attendee.getCollege()), trimToNull(val))) {
+                continue;
+            }
+
+            if (val != null && !val.isBlank()) {
+                String trimmedVal = val.trim();
+                String label = (field.getLabel() != null && !field.getLabel().isBlank())
+                        ? field.getLabel().trim()
+                        : humanizeFieldKey(origKey);
+                String type = field.getFieldType() != null ? field.getFieldType().name() : FieldType.TEXT.name();
+
+                details.add(AttendeeFormDetailDto.builder()
+                        .fieldKey(origKey)
+                        .label(label)
+                        .fieldType(type)
+                        .value(trimmedVal)
+                        .displayOrder(field.getDisplayOrder())
+                        .build());
+                dynamicAnswers.put(origKey, trimmedVal);
+                consumedLowerKeys.add(lk);
+            }
+        }
+
+        int nextOrder = details.stream()
+                .map(AttendeeFormDetailDto::getDisplayOrder)
+                .filter(Objects::nonNull)
+                .max(Integer::compareTo)
+                .orElse(0) + 1;
+
+        // Append any submitted dynamic answers whose keys are not in the current/resolved schema
+        for (Map.Entry<String, AttendeeRegistrationAnswer> entry : answerByLowerKey.entrySet()) {
+            String lk = entry.getKey();
+            if (consumedLowerKeys.contains(lk)) {
+                continue;
+            }
+            AttendeeRegistrationAnswer ans = entry.getValue();
+            String val = ans.getFieldValue();
+            if (val != null && !val.isBlank()) {
+                String origKey = ans.getFieldKey().trim();
+                String trimmedVal = val.trim();
+                details.add(AttendeeFormDetailDto.builder()
+                        .fieldKey(origKey)
+                        .label(humanizeFieldKey(origKey))
+                        .fieldType(FieldType.TEXT.name())
+                        .value(trimmedVal)
+                        .displayOrder(nextOrder++)
+                        .build());
+                dynamicAnswers.put(origKey, trimmedVal);
+                consumedLowerKeys.add(lk);
+            }
+        }
+
+        // Ensure core structured Attendee columns are also surfaced if not already captured above
+        if (attendee != null) {
+            nextOrder = appendFallbackColumn(details, dynamicAnswers, consumedLowerKeys,
+                    "fullName", "Full Name", FieldType.TEXT.name(), attendee.getFullName(),
+                    Set.of("fullname", "name", "attendeename"), nextOrder);
+            nextOrder = appendFallbackColumn(details, dynamicAnswers, consumedLowerKeys,
+                    "email", "Email Address", FieldType.EMAIL.name(), attendee.getEmail(),
+                    Set.of("email", "attendeeemail", "emailaddress"), nextOrder);
+            nextOrder = appendFallbackColumn(details, dynamicAnswers, consumedLowerKeys,
+                    "mobileNumber", "Mobile Number", FieldType.PHONE.name(), attendee.getMobileNumber(),
+                    Set.of("mobilenumber", "mobile", "phone", "phonenumber", "contactnumber"), nextOrder);
+            boolean collegeMirrorsConsumedOrg = consumedLowerKeys.contains("organization")
+                    && Objects.equals(trimToNull(attendee.getCollege()), trimToNull(attendee.getOrganization()));
+            if (!collegeMirrorsConsumedOrg) {
+                nextOrder = appendFallbackColumn(details, dynamicAnswers, consumedLowerKeys,
+                        "college", "College / Institution", FieldType.TEXT.name(), attendee.getCollege(),
+                        Set.of("college", "collegename", "institution", "institute"), nextOrder);
+            }
+            boolean orgMirrorsCollege = attendee.getCollege() != null
+                    && Objects.equals(trimToNull(attendee.getCollege()), trimToNull(attendee.getOrganization()));
+            if (!orgMirrorsCollege) {
+                nextOrder = appendFallbackColumn(details, dynamicAnswers, consumedLowerKeys,
+                        "organization", "Organization / Company", FieldType.TEXT.name(), attendee.getOrganization(),
+                        Set.of("organization", "organisation", "company"), nextOrder);
+            }
+            nextOrder = appendFallbackColumn(details, dynamicAnswers, consumedLowerKeys,
+                    "course", "Course / Degree", FieldType.TEXT.name(), attendee.getCourse(),
+                    Set.of("course", "degree", "program"), nextOrder);
+            nextOrder = appendFallbackColumn(details, dynamicAnswers, consumedLowerKeys,
+                    "yearSemester", "Year / Semester", FieldType.TEXT.name(), attendee.getYearSemester(),
+                    Set.of("yearsemester", "year", "semester"), nextOrder);
+            nextOrder = appendFallbackColumn(details, dynamicAnswers, consumedLowerKeys,
+                    "studentId", "Student ID / Roll No", FieldType.TEXT.name(), attendee.getStudentId(),
+                    Set.of("studentid", "rollno", "rollnumber"), nextOrder);
+            appendFallbackColumn(details, dynamicAnswers, consumedLowerKeys,
+                    "designation", "Designation / Title", FieldType.TEXT.name(), attendee.getDesignation(),
+                    Set.of("designation", "title", "role"), nextOrder);
+        }
+
+        return new ResolvedAttendeeFormDetails(details, dynamicAnswers);
+    }
+
+    private List<FormFieldDto> resolveSchemaFieldsForAnswers(
+            EventPass pass,
+            List<AttendeeRegistrationAnswer> answers,
+            Map<UUID, List<FormFieldDto>> categorySchemaCache) {
+
+        for (AttendeeRegistrationAnswer ans : answers) {
+            if (ans.getFormVersion() != null && ans.getFormVersion().getSchemaSnapshot() != null
+                    && !ans.getFormVersion().getSchemaSnapshot().isBlank()) {
+                List<FormFieldDto> parsed = parseSchemaSnapshot(ans.getFormVersion().getSchemaSnapshot());
+                if (!parsed.isEmpty()) {
+                    return parsed;
+                }
+            }
+        }
+
+        if (pass != null) {
+            UUID epcId = pass.getEventCategory() != null ? pass.getEventCategory().getId() : null;
+            String code = pass.getPassCategory() != null ? pass.getPassCategory().getCode() : pass.getCategory();
+            if (epcId == null && pass.getEvent() != null && code != null && !code.isBlank()) {
+                EventPassCategory epc = eventPassCategoryRepository
+                        .findByEventIdAndCategoryCode(pass.getEvent().getId(), code)
+                        .orElse(null);
+                if (epc != null) {
+                    epcId = epc.getId();
+                }
+            }
+            if (epcId != null) {
+                if (categorySchemaCache != null && categorySchemaCache.containsKey(epcId)) {
+                    return categorySchemaCache.get(epcId);
+                }
+                List<FormFieldDto> resolved = Collections.emptyList();
+                RegistrationFormVersion published = registrationFormVersionRepository
+                        .findTopByEventPassCategoryIdAndPublishedTrueOrderByVersionNumberDesc(epcId)
+                        .orElse(null);
+                if (published != null && published.getSchemaSnapshot() != null && !published.getSchemaSnapshot().isBlank()) {
+                    resolved = parseSchemaSnapshot(published.getSchemaSnapshot());
+                }
+                if (resolved.isEmpty()) {
+                    List<FormFieldConfig> drafts = formFieldConfigRepository.findByEventPassCategoryIdOrderByDisplayOrderAsc(epcId);
+                    if (!drafts.isEmpty()) {
+                        resolved = drafts.stream().map(this::toDto).collect(Collectors.toList());
+                    }
+                }
+                if (resolved.isEmpty()) {
+                    resolved = getDefaultFieldsForCategory(code != null ? code : "OTHER");
+                }
+                if (categorySchemaCache != null) {
+                    categorySchemaCache.put(epcId, resolved);
+                }
+                return resolved;
+            }
+            return getDefaultFieldsForCategory(code != null ? code : "OTHER");
+        }
+        return Collections.emptyList();
+    }
+
+    private int appendFallbackColumn(
+            List<AttendeeFormDetailDto> details,
+            Map<String, String> dynamicAnswers,
+            Set<String> consumedLowerKeys,
+            String fieldKey,
+            String label,
+            String fieldType,
+            String rawValue,
+            Set<String> aliasLowerKeys,
+            int nextOrder) {
+
+        if (rawValue == null || rawValue.isBlank()) {
+            return nextOrder;
+        }
+        for (String alias : aliasLowerKeys) {
+            if (consumedLowerKeys.contains(alias)) {
+                return nextOrder;
+            }
+        }
+        String trimmed = rawValue.trim();
+        details.add(AttendeeFormDetailDto.builder()
+                .fieldKey(fieldKey)
+                .label(label)
+                .fieldType(fieldType)
+                .value(trimmed)
+                .displayOrder(nextOrder)
+                .build());
+        dynamicAnswers.put(fieldKey, trimmed);
+        consumedLowerKeys.add(fieldKey.toLowerCase());
+        return nextOrder + 1;
+    }
+
+    private String resolveAttendeeColumnByKey(Attendee attendee, String lowerKey) {
+        if (attendee == null || lowerKey == null) {
+            return null;
+        }
+        return switch (lowerKey) {
+            case "fullname", "name", "attendeename" -> attendee.getFullName();
+            case "email", "attendeeemail", "emailaddress" -> attendee.getEmail();
+            case "mobilenumber", "mobile", "phone", "phonenumber", "contactnumber" -> attendee.getMobileNumber();
+            case "college", "collegename", "institution", "institute" -> attendee.getCollege();
+            case "organization", "organisation", "company" -> attendee.getOrganization();
+            case "course", "degree", "program" -> attendee.getCourse();
+            case "yearsemester", "year", "semester" -> attendee.getYearSemester();
+            case "studentid", "rollno", "rollnumber" -> attendee.getStudentId();
+            case "designation", "title", "role" -> attendee.getDesignation();
+            default -> null;
+        };
+    }
+
+    private String humanizeFieldKey(String key) {
+        if (key == null || key.isBlank()) {
+            return "";
+        }
+        String spaced = key.trim()
+                .replaceAll("[_\\-]+", " ")
+                .replaceAll("([a-z0-9])([A-Z])", "$1 $2")
+                .trim();
+        if (spaced.isEmpty()) {
+            return key;
+        }
+        return Arrays.stream(spaced.split("\\s+"))
+                .filter(w -> !w.isEmpty())
+                .map(w -> Character.toUpperCase(w.charAt(0)) + (w.length() > 1 ? w.substring(1) : ""))
+                .collect(Collectors.joining(" "));
+    }
+
+    private String trimToNull(String val) {
+        if (val == null) return null;
+        String trimmed = val.trim();
+        return trimmed.isEmpty() ? null : trimmed;
     }
 }

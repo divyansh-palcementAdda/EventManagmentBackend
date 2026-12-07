@@ -2,6 +2,8 @@ package com.app.eventmanagmentsystem.service.impl;
 
 import com.app.eventmanagmentsystem.exceptions.InvalidRequestException;
 import com.app.eventmanagmentsystem.exceptions.ResourceNotFoundException;
+import com.app.eventmanagmentsystem.model.Attendee;
+import com.app.eventmanagmentsystem.model.AttendeeRegistrationAnswer;
 import com.app.eventmanagmentsystem.model.CheckIn;
 import com.app.eventmanagmentsystem.model.Event;
 import com.app.eventmanagmentsystem.model.EventDay;
@@ -12,6 +14,7 @@ import com.app.eventmanagmentsystem.model.enums.AuditOutcome;
 import com.app.eventmanagmentsystem.model.enums.EventStatus;
 import com.app.eventmanagmentsystem.model.enums.PassCategory;
 import com.app.eventmanagmentsystem.model.enums.PassStatus;
+import com.app.eventmanagmentsystem.payload.category.FormFieldDto;
 import com.app.eventmanagmentsystem.payload.event.EventDayResponse;
 import com.app.eventmanagmentsystem.payload.pass.GeneratePassRequest;
 import com.app.eventmanagmentsystem.payload.pass.PassResponse;
@@ -58,6 +61,8 @@ public class PassGenerationService {
     private final CheckInRepository checkInRepository;
     private final PassCategoryRepository passCategoryRepository;
     private final EventPassCategoryRepository eventPassCategoryRepository;
+    private final AttendeeRegistrationAnswerRepository attendeeRegistrationAnswerRepository;
+    private final FormBuilderService formBuilderService;
     private final QrTokenUtil qrTokenUtil;
     private final PassCodeGenerator passCodeGenerator;
     private final AuditLogService auditLogService;
@@ -334,7 +339,24 @@ public class PassGenerationService {
                 checkInRepository.findByPassIdIn(pagePassIds).stream()
                         .collect(Collectors.groupingBy(c -> c.getPass().getId()));
 
-        return page.map(pass -> toResponseWithCheckInInfo(pass, checkInsByPass.get(pass.getId())));
+        List<UUID> activatedPassIds = page.getContent().stream()
+                .filter(p -> p.getAttendee() != null)
+                .map(EventPass::getId)
+                .collect(Collectors.toList());
+        Map<UUID, List<AttendeeRegistrationAnswer>> answersByPass = activatedPassIds.isEmpty() ? Collections.emptyMap() :
+                attendeeRegistrationAnswerRepository.findByPassIdIn(activatedPassIds).stream()
+                        .filter(a -> a.getPass() != null)
+                        .collect(Collectors.groupingBy(a -> a.getPass().getId()));
+
+        Map<UUID, List<FormFieldDto>> schemaCache = new HashMap<>();
+
+        return page.map(pass -> buildPassResponse(
+                pass,
+                pass.getEvent(),
+                checkInsByPass.get(pass.getId()),
+                answersByPass.getOrDefault(pass.getId(), Collections.emptyList()),
+                schemaCache,
+                null));
     }
 
     @PreAuthorize("hasAuthority('PASS_VIEW')")
@@ -359,22 +381,50 @@ public class PassGenerationService {
     }
 
     private PassResponse toResponseWithToken(EventPass pass, String rawToken, Event event) {
-        String attendeeName = pass.getAttendee() != null ? pass.getAttendee().getFullName() : null;
-        String attendeeEmail = pass.getAttendee() != null ? pass.getAttendee().getEmail() : null;
-        String attendeeMobile = pass.getAttendee() != null ? pass.getAttendee().getMobileNumber() : null;
+        return buildPassResponse(pass, event, Collections.emptyList(), Collections.emptyList(), Collections.emptyMap(), rawToken);
+    }
+
+    private PassResponse toResponseWithoutToken(EventPass pass) {
+        List<CheckIn> checkIns = checkInRepository.findByPassId(pass.getId());
+        List<AttendeeRegistrationAnswer> answers = Collections.emptyList();
+        if (pass.getAttendee() != null) {
+            answers = attendeeRegistrationAnswerRepository.findByPassIdWithFormVersion(pass.getId());
+            if (answers.isEmpty()) {
+                answers = attendeeRegistrationAnswerRepository.findByAttendeeIdWithFormVersion(pass.getAttendee().getId());
+            }
+        }
+        return buildPassResponse(pass, pass.getEvent(), checkIns, answers, new HashMap<>(), null);
+    }
+
+    private PassResponse buildPassResponse(
+            EventPass pass,
+            Event event,
+            List<CheckIn> checkIns,
+            List<AttendeeRegistrationAnswer> answers,
+            Map<UUID, List<FormFieldDto>> schemaCache,
+            String rawToken) {
+        Attendee attendee = pass.getAttendee();
+        String attendeeName = attendee != null ? attendee.getFullName() : null;
+        String attendeeEmail = attendee != null ? attendee.getEmail() : null;
+        String attendeeMobile = attendee != null ? attendee.getMobileNumber() : null;
+
+        boolean isCheckedIn = checkIns != null && !checkIns.isEmpty();
+        long count = checkIns != null ? checkIns.size() : 0L;
+        Instant lastCheckIn = isCheckedIn ? checkIns.get(0).getCheckedInAt() : null;
+        boolean goodiesProvided = checkIns != null && checkIns.stream().anyMatch(CheckIn::isGoodiesProvided);
+        Instant goodiesAt = goodiesProvided
+                ? checkIns.stream().filter(CheckIn::isGoodiesProvided).map(CheckIn::getGoodiesProvidedAt).findFirst().orElse(null)
+                : null;
+        String goodiesByName = goodiesProvided
+                ? checkIns.stream().filter(CheckIn::isGoodiesProvided).map(CheckIn::getGoodiesProvidedByName).findFirst().orElse(null)
+                : null;
         String catName = pass.getPassCategory() != null ? pass.getPassCategory().getName() : pass.getCategory();
         var actMode = pass.getEventCategory() != null ? pass.getEventCategory().getActivationMode() : com.app.eventmanagmentsystem.model.enums.ActivationMode.SELF_SERVICE;
-        boolean qrReq = true;
-        if ("VIP".equalsIgnoreCase(pass.getCategory())
-                || (pass.getPassCategory() != null && "VIP".equalsIgnoreCase(pass.getPassCategory().getCode()))
-                || (pass.getCategory() != null && pass.getCategory().toUpperCase().contains("VIP"))) {
-            qrReq = false;
-        } else if (pass.getEventCategory() != null) {
-            qrReq = pass.getEventCategory().isQrRequired()
-                    && pass.getEventCategory().getActivationMode() != com.app.eventmanagmentsystem.model.enums.ActivationMode.NO_QR_WALK_IN;
-        } else {
-            qrReq = pass.getTokenHash() != null;
-        }
+        boolean qrReq = resolveQrRequired(pass);
+
+        FormBuilderService.ResolvedAttendeeFormDetails resolved = (attendee != null || (answers != null && !answers.isEmpty()))
+                ? formBuilderService.resolveAttendeeFormDetails(attendee, pass, answers, schemaCache)
+                : null;
 
         return PassResponse.builder()
                 .id(pass.getId())
@@ -388,106 +438,20 @@ public class PassGenerationService {
                 .status(pass.getStatus())
                 .eventId(event.getId())
                 .eventCode(event.getEventCode())
+                .eventName(event.getName())
                 .generatedAt(pass.getGeneratedAt())
                 .activatedAt(pass.getActivatedAt())
                 .attendeeName(attendeeName)
                 .attendeeEmail(attendeeEmail)
                 .attendeeMobileNumber(attendeeMobile)
-                .checkedIn(false)
-                .checkInCount(0L)
-                .validDays(mapDays(pass.getValidDays()))
-                .rawToken(rawToken)
-                .build();
-    }
-
-    private PassResponse toResponseWithoutToken(EventPass pass) {
-        String attendeeName = pass.getAttendee() != null ? pass.getAttendee().getFullName() : null;
-        String attendeeEmail = pass.getAttendee() != null ? pass.getAttendee().getEmail() : null;
-        String attendeeMobile = pass.getAttendee() != null ? pass.getAttendee().getMobileNumber() : null;
-        boolean isCheckedIn = checkInRepository.existsByPassId(pass.getId());
-        String catName = pass.getPassCategory() != null ? pass.getPassCategory().getName() : pass.getCategory();
-        var actMode = pass.getEventCategory() != null ? pass.getEventCategory().getActivationMode() : com.app.eventmanagmentsystem.model.enums.ActivationMode.SELF_SERVICE;
-        boolean qrReq = true;
-        if ("VIP".equalsIgnoreCase(pass.getCategory())
-                || (pass.getPassCategory() != null && "VIP".equalsIgnoreCase(pass.getPassCategory().getCode()))
-                || (pass.getCategory() != null && pass.getCategory().toUpperCase().contains("VIP"))) {
-            qrReq = false;
-        } else if (pass.getEventCategory() != null) {
-            qrReq = pass.getEventCategory().isQrRequired()
-                    && pass.getEventCategory().getActivationMode() != com.app.eventmanagmentsystem.model.enums.ActivationMode.NO_QR_WALK_IN;
-        } else {
-            qrReq = pass.getTokenHash() != null;
-        }
-
-        return PassResponse.builder()
-                .id(pass.getId())
-                .passNumber(pass.getPassNumber())
-                .uniqueCode(pass.getUniqueCode())
-                .sequenceNumber(pass.getSequenceNumber())
-                .category(pass.getCategory())
-                .categoryName(catName)
-                .activationMode(actMode)
-                .qrRequired(qrReq)
-                .status(pass.getStatus())
-                .eventId(pass.getEvent().getId())
-                .eventCode(pass.getEvent().getEventCode())
-                .generatedAt(pass.getGeneratedAt())
-                .activatedAt(pass.getActivatedAt())
-                .attendeeName(attendeeName)
-                .attendeeEmail(attendeeEmail)
-                .attendeeMobileNumber(attendeeMobile)
-                .checkedIn(isCheckedIn)
-                .checkInCount(isCheckedIn ? 1L : 0L)
-                .validDays(mapDays(pass.getValidDays()))
-                .rawToken(null)
-                .build();
-    }
-
-    private PassResponse toResponseWithCheckInInfo(EventPass pass, List<CheckIn> checkIns) {
-        String attendeeName = pass.getAttendee() != null ? pass.getAttendee().getFullName() : null;
-        String attendeeEmail = pass.getAttendee() != null ? pass.getAttendee().getEmail() : null;
-        String attendeeMobile = pass.getAttendee() != null ? pass.getAttendee().getMobileNumber() : null;
-        boolean isCheckedIn = checkIns != null && !checkIns.isEmpty();
-        long count = checkIns != null ? checkIns.size() : 0L;
-        Instant lastCheckIn = isCheckedIn ? checkIns.get(0).getCheckedInAt() : null;
-        boolean goodiesProvided = checkIns != null && checkIns.stream().anyMatch(CheckIn::isGoodiesProvided);
-        Instant goodiesAt = goodiesProvided
-                ? checkIns.stream().filter(CheckIn::isGoodiesProvided).map(CheckIn::getGoodiesProvidedAt).findFirst().orElse(null)
-                : null;
-        String goodiesByName = goodiesProvided
-                ? checkIns.stream().filter(CheckIn::isGoodiesProvided).map(CheckIn::getGoodiesProvidedByName).findFirst().orElse(null)
-                : null;
-        String catName = pass.getPassCategory() != null ? pass.getPassCategory().getName() : pass.getCategory();
-        var actMode = pass.getEventCategory() != null ? pass.getEventCategory().getActivationMode() : com.app.eventmanagmentsystem.model.enums.ActivationMode.SELF_SERVICE;
-        boolean qrReq = true;
-        if ("VIP".equalsIgnoreCase(pass.getCategory())
-                || (pass.getPassCategory() != null && "VIP".equalsIgnoreCase(pass.getPassCategory().getCode()))
-                || (pass.getCategory() != null && pass.getCategory().toUpperCase().contains("VIP"))) {
-            qrReq = false;
-        } else if (pass.getEventCategory() != null) {
-            qrReq = pass.getEventCategory().isQrRequired()
-                    && pass.getEventCategory().getActivationMode() != com.app.eventmanagmentsystem.model.enums.ActivationMode.NO_QR_WALK_IN;
-        } else {
-            qrReq = pass.getTokenHash() != null;
-        }
-
-        return PassResponse.builder()
-                .id(pass.getId())
-                .passNumber(pass.getPassNumber())
-                .uniqueCode(pass.getUniqueCode())
-                .sequenceNumber(pass.getSequenceNumber())
-                .category(pass.getCategory())
-                .categoryName(catName)
-                .activationMode(actMode)
-                .qrRequired(qrReq)
-                .status(pass.getStatus())
-                .eventId(pass.getEvent().getId())
-                .eventCode(pass.getEvent().getEventCode())
-                .generatedAt(pass.getGeneratedAt())
-                .activatedAt(pass.getActivatedAt())
-                .attendeeName(attendeeName)
-                .attendeeEmail(attendeeEmail)
-                .attendeeMobileNumber(attendeeMobile)
+                .attendeeOrganization(attendee != null ? attendee.getOrganization() : null)
+                .attendeeDesignation(attendee != null ? attendee.getDesignation() : null)
+                .attendeeCollege(attendee != null ? attendee.getCollege() : null)
+                .attendeeCourse(attendee != null ? attendee.getCourse() : null)
+                .attendeeYearSemester(attendee != null ? attendee.getYearSemester() : null)
+                .attendeeStudentId(attendee != null ? attendee.getStudentId() : null)
+                .formDetails(resolved != null ? resolved.formDetails() : Collections.emptyList())
+                .dynamicAnswers(resolved != null ? resolved.dynamicAnswers() : Collections.emptyMap())
                 .checkedIn(isCheckedIn)
                 .checkInCount(count)
                 .lastCheckedInAt(lastCheckIn)
@@ -495,7 +459,20 @@ public class PassGenerationService {
                 .goodiesProvidedAt(goodiesAt)
                 .goodiesProvidedByName(goodiesByName)
                 .validDays(mapDays(pass.getValidDays()))
-                .rawToken(null)
+                .rawToken(rawToken)
                 .build();
+    }
+
+    private boolean resolveQrRequired(EventPass pass) {
+        if ("VIP".equalsIgnoreCase(pass.getCategory())
+                || (pass.getPassCategory() != null && "VIP".equalsIgnoreCase(pass.getPassCategory().getCode()))
+                || (pass.getCategory() != null && pass.getCategory().toUpperCase().contains("VIP"))) {
+            return false;
+        }
+        if (pass.getEventCategory() != null) {
+            return pass.getEventCategory().isQrRequired()
+                    && pass.getEventCategory().getActivationMode() != com.app.eventmanagmentsystem.model.enums.ActivationMode.NO_QR_WALK_IN;
+        }
+        return pass.getTokenHash() != null;
     }
 }

@@ -18,7 +18,7 @@ import org.springframework.mail.javamail.JavaMailSender;
 import org.springframework.mail.javamail.MimeMessageHelper;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Instant;
 import java.util.List;
@@ -48,6 +48,7 @@ public class EmailOutboxProcessor {
     private final PassImageDataLoader passImageDataLoader;
     private final PassImageService passImageService;
     private final ObjectMapper objectMapper;
+    private final TransactionTemplate transactionTemplate;
 
     @Value("${app.mail.from:noreply@eventpass.local}")
     private String fromAddress;
@@ -58,11 +59,19 @@ public class EmailOutboxProcessor {
     @Value("${app.mail.outbox.max-attempts:5}")
     private int maxAttempts;
 
+    /**
+     * Intentionally NOT annotated with @Transactional so slow PNG rendering and external SMTP I/O
+     * never hold database connections or row locks open.
+     */
     @Scheduled(fixedDelayString = "${app.mail.outbox.poll-delay-ms:30000}")
-    @Transactional
     public void processOutbox() {
-        List<EmailOutbox> pending = outboxRepository.findPendingReadyForDelivery(
-                EmailOutboxStatus.PENDING, Instant.now(), PageRequest.of(0, batchSize));
+        List<EmailOutbox> pending = transactionTemplate.execute(status ->
+                outboxRepository.findPendingReadyForDelivery(
+                        EmailOutboxStatus.PENDING, Instant.now(), PageRequest.of(0, batchSize)));
+
+        if (pending == null || pending.isEmpty()) {
+            return;
+        }
 
         for (EmailOutbox record : pending) {
             attemptDelivery(record);
@@ -75,18 +84,7 @@ public class EmailOutboxProcessor {
 
             // Pass Activation: Always send the rich pass email with artwork background & dynamic QR code
             if (record.getNotificationType() == NotificationType.PASS_ACTIVATION) {
-                PassImageSnapshot snapshot = null;
-                if (record.getReferenceId() != null) {
-                    try {
-                        UUID passId = UUID.fromString(record.getReferenceId());
-                        snapshot = passImageDataLoader.loadSnapshot(passId);
-                    } catch (Exception ex) {
-                        log.warn("Could not load snapshot from referenceId {}: {}", record.getReferenceId(), ex.getMessage());
-                    }
-                }
-                if (snapshot == null && record.getPayload() != null && !record.getPayload().isBlank()) {
-                    snapshot = parseSnapshotFromPayload(record);
-                }
+                PassImageSnapshot snapshot = transactionTemplate.execute(status -> loadActivationSnapshot(record));
 
                 if (snapshot != null) {
                     sendPassActivationEmail(record, snapshot);
@@ -106,29 +104,49 @@ public class EmailOutboxProcessor {
                 mailSender.send(message);
             }
 
-            record.setStatus(EmailOutboxStatus.SENT);
-            record.setSentAt(Instant.now());
-            outboxRepository.save(record);
+            transactionTemplate.executeWithoutResult(status -> {
+                record.setStatus(EmailOutboxStatus.SENT);
+                record.setSentAt(Instant.now());
+                outboxRepository.save(record);
+            });
             log.info("Email sent to {} for type {}", record.getRecipientEmail(), record.getNotificationType());
 
         } catch (Exception e) {
-            int attempts = record.getAttemptCount() + 1;
-            record.setAttemptCount(attempts);
-            record.setLastError(sanitizeError(e.getMessage()));
+            transactionTemplate.executeWithoutResult(status -> {
+                int attempts = record.getAttemptCount() + 1;
+                record.setAttemptCount(attempts);
+                record.setLastError(sanitizeError(e.getMessage()));
 
-            if (attempts >= Math.min(record.getMaxAttempts(), maxAttempts)) {
-                record.setStatus(EmailOutboxStatus.FAILED);
-                log.warn("Email permanently failed for recipient {} after {} attempts",
-                        record.getRecipientEmail(), attempts);
-            } else {
-                // Exponential backoff: 2^attempt minutes
-                long backoffMinutes = (long) Math.pow(2, attempts);
-                record.setNextRetryAt(Instant.now().plusSeconds(backoffMinutes * 60));
-                log.warn("Email delivery failed (attempt {}), next retry in {} minutes: {}",
-                        attempts, backoffMinutes, e.getMessage());
-            }
-            outboxRepository.save(record);
+                if (attempts >= Math.min(record.getMaxAttempts(), maxAttempts)) {
+                    record.setStatus(EmailOutboxStatus.FAILED);
+                    log.warn("Email permanently failed for recipient {} after {} attempts",
+                            record.getRecipientEmail(), attempts);
+                } else {
+                    // Exponential backoff: 2^attempt minutes
+                    long backoffMinutes = (long) Math.pow(2, attempts);
+                    record.setNextRetryAt(Instant.now().plusSeconds(backoffMinutes * 60));
+                    log.warn("Email delivery failed (attempt {}), next retry in {} minutes: {}",
+                            attempts, backoffMinutes, e.getMessage());
+                }
+                outboxRepository.save(record);
+            });
         }
+    }
+
+    private PassImageSnapshot loadActivationSnapshot(EmailOutbox record) {
+        PassImageSnapshot snapshot = null;
+        if (record.getReferenceId() != null) {
+            try {
+                UUID passId = UUID.fromString(record.getReferenceId());
+                snapshot = passImageDataLoader.loadSnapshot(passId);
+            } catch (Exception ex) {
+                log.warn("Could not load snapshot from referenceId {}: {}", record.getReferenceId(), ex.getMessage());
+            }
+        }
+        if (snapshot == null && record.getPayload() != null && !record.getPayload().isBlank()) {
+            snapshot = parseSnapshotFromPayload(record);
+        }
+        return snapshot;
     }
 
     private void sendPassActivationEmail(EmailOutbox record, PassImageSnapshot snapshot) throws Exception {

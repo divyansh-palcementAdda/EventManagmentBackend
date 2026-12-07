@@ -33,7 +33,14 @@ public class WhatsAppNotificationService {
      */
     @Transactional
     public boolean enqueuePassActivation(EventPass pass, Attendee attendee) {
-        WhatsAppNotificationSettings settings = settingsService.getOrCreateSettings();
+        return enqueuePassActivation(pass, attendee, settingsService.getOrCreateSettings());
+    }
+
+    @Transactional
+    public boolean enqueuePassActivation(EventPass pass, Attendee attendee, WhatsAppNotificationSettings settings) {
+        if (settings == null) {
+            settings = settingsService.getOrCreateSettings();
+        }
         if (!settings.isIntegrationEnabled() || !settings.isPassActivationNotificationEnabled()) {
             log.debug("Pass activation WhatsApp notification skipped (Integration: {}, Toggle: {})",
                     settings.isIntegrationEnabled(), settings.isPassActivationNotificationEnabled());

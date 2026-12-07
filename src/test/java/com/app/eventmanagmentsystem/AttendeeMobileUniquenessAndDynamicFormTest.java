@@ -11,6 +11,8 @@ import com.app.eventmanagmentsystem.model.enums.EventStatus;
 import com.app.eventmanagmentsystem.model.enums.FieldType;
 import com.app.eventmanagmentsystem.model.enums.IdentityPolicy;
 import com.app.eventmanagmentsystem.model.enums.PassStatus;
+import com.app.eventmanagmentsystem.payload.attendee.AttendeeFormDetailDto;
+import com.app.eventmanagmentsystem.payload.attendee.AttendeeResponse;
 import com.app.eventmanagmentsystem.payload.category.FormFieldDto;
 import com.app.eventmanagmentsystem.payload.pass.ActivatePassRequest;
 import com.app.eventmanagmentsystem.payload.pass.GeneratePassRequest;
@@ -20,6 +22,7 @@ import com.app.eventmanagmentsystem.repository.EventPassCategoryRepository;
 import com.app.eventmanagmentsystem.repository.EventPassRepository;
 import com.app.eventmanagmentsystem.repository.EventRepository;
 import com.app.eventmanagmentsystem.repository.PassCategoryRepository;
+import com.app.eventmanagmentsystem.service.impl.AttendeeService;
 import com.app.eventmanagmentsystem.service.impl.FormBuilderService;
 import com.app.eventmanagmentsystem.service.impl.PassActivationService;
 import com.app.eventmanagmentsystem.service.impl.PassGenerationService;
@@ -29,6 +32,8 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.security.test.context.support.WithMockUser;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.transaction.annotation.Transactional;
@@ -67,6 +72,9 @@ public class AttendeeMobileUniquenessAndDynamicFormTest {
 
     @Autowired
     private FormBuilderService formBuilderService;
+
+    @Autowired
+    private AttendeeService attendeeService;
 
     private Event eventA;
     private Event eventB;
@@ -405,5 +413,138 @@ public class AttendeeMobileUniquenessAndDynamicFormTest {
 
         PassResponse res = passActivationService.activatePass(actReq);
         assertThat(res.getStatus()).isEqualTo(PassStatus.ACTIVATED);
+    }
+
+    @Test
+    @WithMockUser(authorities = {
+            "REGISTRATION_FORM_UPDATE", "REGISTRATION_FORM_PUBLISH",
+            "PASS_GENERATE", "PASS_VIEW", "ATTENDEE_VIEW", "SUPER_ADMIN"
+    })
+    @DisplayName("Attendee & Pass Detail APIs return all dynamic form answers with schema labels and order")
+    void testAttendeeDetailApisReturnAllDynamicFormFields() {
+        List<FormFieldDto> fields = List.of(
+                FormFieldDto.builder()
+                        .fieldKey("fullName")
+                        .label("Participant Full Name")
+                        .fieldType(FieldType.TEXT)
+                        .required(true)
+                        .visible(true)
+                        .displayOrder(1)
+                        .active(true)
+                        .build(),
+                FormFieldDto.builder()
+                        .fieldKey("email")
+                        .label("Official Email")
+                        .fieldType(FieldType.EMAIL)
+                        .required(true)
+                        .visible(true)
+                        .displayOrder(2)
+                        .active(true)
+                        .build(),
+                FormFieldDto.builder()
+                        .fieldKey("mobileNumber")
+                        .label("WhatsApp Number")
+                        .fieldType(FieldType.PHONE)
+                        .required(true)
+                        .visible(true)
+                        .displayOrder(3)
+                        .active(true)
+                        .build(),
+                FormFieldDto.builder()
+                        .fieldKey("organization")
+                        .label("Company / Institution")
+                        .fieldType(FieldType.TEXT)
+                        .required(true)
+                        .visible(true)
+                        .displayOrder(4)
+                        .active(true)
+                        .build(),
+                FormFieldDto.builder()
+                        .fieldKey("tShirtSize")
+                        .label("T-Shirt Size")
+                        .fieldType(FieldType.SELECT)
+                        .options(List.of("S", "M", "L", "XL"))
+                        .required(true)
+                        .visible(true)
+                        .displayOrder(5)
+                        .active(true)
+                        .build(),
+                FormFieldDto.builder()
+                        .fieldKey("dietaryPreference")
+                        .label("Dietary Preference")
+                        .fieldType(FieldType.TEXT)
+                        .required(false)
+                        .visible(true)
+                        .displayOrder(6)
+                        .active(true)
+                        .build()
+        );
+        formBuilderService.saveDraftFields(epcGuestEventA.getId(), fields);
+        formBuilderService.publishFormVersion(epcGuestEventA.getId(), "Full delegate dynamic schema");
+
+        GeneratePassRequest genReq = new GeneratePassRequest();
+        genReq.setEventId(eventA.getId());
+        genReq.setBatchSize(1);
+        genReq.setEventCategoryId(epcGuestEventA.getId());
+        PassResponse generated = passGenerationService.generatePasses(genReq).get(0);
+
+        ActivatePassRequest actReq = new ActivatePassRequest();
+        actReq.setEventId(eventA.getId());
+        actReq.setRawToken(generated.getRawToken());
+        actReq.setAnswers(Map.of(
+                "fullName", "Gaurav Choudhary",
+                "email", "gaurav2162@hotmail.com",
+                "mobileNumber", "+919826021711",
+                "organization", "Acme Labs",
+                "tShirtSize", "L",
+                "dietaryPreference", "Vegetarian",
+                "emergencyContact", "9998887776"
+        ));
+
+        PassResponse activated = passActivationService.activatePass(actReq);
+        assertThat(activated.getStatus()).isEqualTo(PassStatus.ACTIVATED);
+
+        PassResponse passDetail = passGenerationService.getPass(activated.getId());
+        assertThat(passDetail.getAttendeeOrganization()).isEqualTo("Acme Labs");
+        assertThat(passDetail.getDynamicAnswers())
+                .containsEntry("tShirtSize", "L")
+                .containsEntry("dietaryPreference", "Vegetarian")
+                .containsEntry("emergencyContact", "9998887776");
+        assertThat(passDetail.getFormDetails())
+                .extracting(AttendeeFormDetailDto::getLabel)
+                .containsExactly(
+                        "Participant Full Name",
+                        "Official Email",
+                        "WhatsApp Number",
+                        "Company / Institution",
+                        "T-Shirt Size",
+                        "Dietary Preference",
+                        "Emergency Contact"
+                );
+
+        Page<PassResponse> passPage = passGenerationService.searchPassesByEvent(
+                eventA.getId(), null, null, (String) null, null, null, null, null, PageRequest.of(0, 10));
+        PassResponse fromList = passPage.getContent().stream()
+                .filter(p -> p.getId().equals(activated.getId()))
+                .findFirst()
+                .orElseThrow();
+        assertThat(fromList.getDynamicAnswers()).containsEntry("tShirtSize", "L");
+        assertThat(fromList.getFormDetails()).hasSize(7);
+
+        Page<AttendeeResponse> attendeePage = attendeeService.getAttendees(
+                eventA.getId(), null, null, null, null, PageRequest.of(0, 10));
+        AttendeeResponse attendeeFromList = attendeePage.getContent().get(0);
+        assertThat(attendeeFromList.getDynamicAnswers())
+                .containsEntry("tShirtSize", "L")
+                .containsEntry("dietaryPreference", "Vegetarian");
+
+        AttendeeResponse attendeeById = attendeeService.getAttendeeById(attendeeFromList.getId());
+        assertThat(attendeeById.getFormDetails())
+                .extracting(AttendeeFormDetailDto::getFieldKey, AttendeeFormDetailDto::getValue)
+                .contains(
+                        org.assertj.core.groups.Tuple.tuple("tShirtSize", "L"),
+                        org.assertj.core.groups.Tuple.tuple("dietaryPreference", "Vegetarian"),
+                        org.assertj.core.groups.Tuple.tuple("emergencyContact", "9998887776")
+                );
     }
 }
