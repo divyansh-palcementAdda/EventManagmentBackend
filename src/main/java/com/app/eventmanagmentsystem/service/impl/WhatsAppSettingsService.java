@@ -126,7 +126,7 @@ public class WhatsAppSettingsService {
         return toResponse(s, connected, errorMsg);
     }
 
-    @PreAuthorize("hasAuthority('WHATSAPP_TEMPLATE_VIEW')")
+    @PreAuthorize("hasAnyAuthority('WHATSAPP_TEMPLATE_VIEW', 'WHATSAPP_MESSAGE_SEND', 'WHATSAPP_CONFIG_MANAGE')")
     public List<BotsenseTemplateItem> getAvailableTemplates() {
         return botsenseApiClient.listTemplates();
     }

@@ -11,16 +11,22 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
+import javax.imageio.IIOImage;
 import javax.imageio.ImageIO;
+import javax.imageio.ImageWriteParam;
+import javax.imageio.ImageWriter;
+import javax.imageio.stream.ImageOutputStream;
 import java.awt.*;
 import java.awt.geom.RoundRectangle2D;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.util.EnumMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -38,6 +44,27 @@ import java.util.stream.Collectors;
 public class RcfEmailPassService {
 
     private final PassImageService passImageService;
+    private volatile BufferedImage cachedEmailTemplate;
+
+    private BufferedImage getEmailTemplate() {
+        BufferedImage cached = cachedEmailTemplate;
+        if (cached != null) {
+            return cached;
+        }
+        synchronized (this) {
+            if (cachedEmailTemplate != null) {
+                return cachedEmailTemplate;
+            }
+            try (InputStream in = getClass().getResourceAsStream("/passes/rcf mail1.png")) {
+                if (in != null) {
+                    cachedEmailTemplate = ImageIO.read(in);
+                }
+            } catch (IOException e) {
+                log.warn("Failed reading /passes/rcf mail1.png: {}", e.getMessage());
+            }
+            return cachedEmailTemplate;
+        }
+    }
 
     /**
      * Check if a pass belongs to the Renaissance Coffee Festival (RCF) or activation event.
@@ -74,12 +101,7 @@ public class RcfEmailPassService {
             throw new IllegalArgumentException("Pass snapshot cannot be null");
         }
         try {
-            BufferedImage templateImg = null;
-            try (InputStream in = getClass().getResourceAsStream("/passes/rcf mail1.png")) {
-                if (in != null) {
-                    templateImg = ImageIO.read(in);
-                }
-            }
+            BufferedImage templateImg = getEmailTemplate();
 
             if (templateImg == null) {
                 log.warn("RCF email background template (/passes/rcf mail1.png) not found, falling back to WhatsApp/standard pass.");
@@ -89,8 +111,10 @@ public class RcfEmailPassService {
             int width = templateImg.getWidth();   // 1080
             int height = templateImg.getHeight(); // 1350
 
-            BufferedImage composite = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
+            BufferedImage composite = new BufferedImage(width, height, BufferedImage.TYPE_INT_RGB);
             Graphics2D g2d = composite.createGraphics();
+            g2d.setColor(Color.WHITE);
+            g2d.fillRect(0, 0, width, height);
 
             g2d.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
             g2d.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
@@ -150,8 +174,25 @@ public class RcfEmailPassService {
 
             g2d.dispose();
 
+            // Encode as high-quality JPEG (~180-250KB instead of ~1.8MB PNG) to prevent SMTP Read timed out
             ByteArrayOutputStream baos = new ByteArrayOutputStream();
-            ImageIO.write(composite, "PNG", baos);
+            Iterator<ImageWriter> writers = ImageIO.getImageWritersByFormatName("jpeg");
+            if (writers.hasNext()) {
+                ImageWriter writer = writers.next();
+                try (ImageOutputStream ios = ImageIO.createImageOutputStream(baos)) {
+                    writer.setOutput(ios);
+                    ImageWriteParam param = writer.getDefaultWriteParam();
+                    if (param.canWriteCompressed()) {
+                        param.setCompressionMode(ImageWriteParam.MODE_EXPLICIT);
+                        param.setCompressionQuality(0.88f);
+                    }
+                    writer.write(null, new IIOImage(composite, null, null), param);
+                } finally {
+                    writer.dispose();
+                }
+            } else {
+                ImageIO.write(composite, "JPEG", baos);
+            }
             return baos.toByteArray();
 
         } catch (Exception e) {

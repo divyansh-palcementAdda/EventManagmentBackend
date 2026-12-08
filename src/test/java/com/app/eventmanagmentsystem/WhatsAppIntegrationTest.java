@@ -325,4 +325,128 @@ public class WhatsAppIntegrationTest {
         boolean allowedWithoutToken = otpService.validateVerificationToken("9876543210", null, testEvent.getId());
         assertThat(allowedWithoutToken).isTrue();
     }
+
+    @Test
+    @DisplayName("Manual Template Send & Resend: Dispatches approved Botsense template with pass image header and logs every send")
+    void testManualSendAndResendApprovedTemplate() {
+        testPass.setStatus(PassStatus.ACTIVATED);
+        testPass.setAttendee(testAttendee);
+        testPass = passRepository.save(testPass);
+
+        SendWhatsAppTemplateRequest req = SendWhatsAppTemplateRequest.builder()
+                .recipientMobile("9876543210")
+                .templateName("rcf_activation_01")
+                .templateLanguage("en")
+                .attendeeId(testAttendee.getId())
+                .passId(testPass.getId())
+                .eventId(testEvent.getId())
+                .usePassImageHeader(true)
+                .bodyParameters(List.of("14th – 16th November, 2026"))
+                .build();
+
+        // First send
+        SendWhatsAppTemplateResponse first = notificationService.sendApprovedTemplateMessage(req, "admin@test.com");
+        assertThat(first.isSuccess()).isTrue();
+        assertThat(first.getStatus()).isEqualTo("SENT");
+        assertThat(first.getProviderMessageId()).isEqualTo("wamid.mock.tpl.456");
+        assertThat(first.getRecipientMobile()).isEqualTo("+919876543210");
+
+        // Second send (Resend) must NOT be blocked by outbox deduplication
+        SendWhatsAppTemplateResponse second = notificationService.sendApprovedTemplateMessage(req, "admin@test.com");
+        assertThat(second.isSuccess()).isTrue();
+        assertThat(second.getStatus()).isEqualTo("SENT");
+
+        verify(botsenseApiClient, times(2)).sendTemplateMessage(
+                eq("+919876543210"),
+                eq("rcf_activation_01"),
+                eq("en"),
+                argThat(components -> components != null
+                        && components.size() == 2
+                        && "header".equals(components.get(0).getType())
+                        && "image".equals(components.get(0).getParameters().get(0).getType())
+                        && components.get(0).getParameters().get(0).getImage().getLink()
+                                .endsWith("/api/v1/passes/" + testPass.getId() + "/whatsapp-pass-image")
+                        && "body".equals(components.get(1).getType())
+                        && "14th – 16th November, 2026".equals(components.get(1).getParameters().get(0).getText()))
+        );
+
+        List<WhatsAppMessageLog> logs = messageLogRepository.findAll();
+        assertThat(logs).hasSize(2);
+        assertThat(logs).allMatch(l -> "SENT".equals(l.getStatus()) && "rcf_activation_01".equals(l.getTemplateName()));
+    }
+
+    @Test
+    @DisplayName("Manual Template Send Failure: Logs FAILED status and surfaces Botsense error details")
+    void testManualSendApprovedTemplateBotsenseFailure() {
+        when(botsenseApiClient.sendTemplateMessage(anyString(), anyString(), anyString(), any()))
+                .thenReturn(BotsenseMessageResponse.builder()
+                        .object("error")
+                        .error(new BotsenseMessageResponse.ErrorDetails("Template parameter mismatch", "VALIDATION_ERROR", 400, "INVALID_PARAMETER"))
+                        .build());
+
+        SendWhatsAppTemplateRequest req = SendWhatsAppTemplateRequest.builder()
+                .recipientMobile("+919876543210")
+                .templateName("custom_approved_tpl")
+                .templateLanguage("en")
+                .bodyParameters(List.of("Rohan", "Pass-001"))
+                .build();
+
+        SendWhatsAppTemplateResponse res = notificationService.sendApprovedTemplateMessage(req, "admin@test.com");
+        assertThat(res.isSuccess()).isFalse();
+        assertThat(res.getStatus()).isEqualTo("FAILED");
+        assertThat(res.getErrorMessage()).isEqualTo("Template parameter mismatch");
+
+        List<WhatsAppMessageLog> logs = messageLogRepository.findAll();
+        assertThat(logs).hasSize(1);
+        assertThat(logs.get(0).getStatus()).isEqualTo("FAILED");
+        assertThat(logs.get(0).getErrorMessage()).isEqualTo("Template parameter mismatch");
+    }
+
+    @Test
+    @DisplayName("Live Template Schema Alignment: Auto-attaches IMAGE header and named parameters to prevent #132012")
+    void testLiveTemplateSchemaAlignmentForNamedAndImageHeaderTemplates() {
+        testPass.setStatus(PassStatus.ACTIVATED);
+        testPass.setAttendee(testAttendee);
+        testPass = passRepository.save(testPass);
+
+        BotsenseTemplateItem liveTpl = BotsenseTemplateItem.builder()
+                .name("rcf_activation_new_direction")
+                .language("en")
+                .status("APPROVED")
+                .templateType("IMAGE")
+                .parameterFormat("NAMED")
+                .body("Hi {{attendee_name}}, your pass is valid on {{event_date}}")
+                .build();
+        when(botsenseApiClient.listTemplates()).thenReturn(List.of(liveTpl));
+
+        SendWhatsAppTemplateRequest req = SendWhatsAppTemplateRequest.builder()
+                .recipientMobile("9876543210")
+                .templateName("rcf_activation_new_direction")
+                .templateLanguage("en")
+                .passId(testPass.getId())
+                .usePassImageHeader(false) // Even if client omitted header flag, backend detects IMAGE header
+                .bodyParameters(List.of("Rohan\nSharma", "Dec 11th 2026"))
+                .build();
+
+        SendWhatsAppTemplateResponse res = notificationService.sendApprovedTemplateMessage(
+                req, "admin@test.com", "https://events.renaissance.ac.in");
+        assertThat(res.isSuccess()).isTrue();
+
+        verify(botsenseApiClient, times(1)).sendTemplateMessage(
+                eq("+919876543210"),
+                eq("rcf_activation_new_direction"),
+                eq("en"),
+                argThat(components -> components != null
+                        && components.size() == 2
+                        && "header".equals(components.get(0).getType())
+                        && "image".equals(components.get(0).getParameters().get(0).getType())
+                        && components.get(0).getParameters().get(0).getImage().getLink()
+                                .startsWith("https://events.renaissance.ac.in/api/v1/passes/")
+                        && "body".equals(components.get(1).getType())
+                        && "attendee_name".equals(components.get(1).getParameters().get(0).getParameterName())
+                        && "Rohan Sharma".equals(components.get(1).getParameters().get(0).getText())
+                        && "event_date".equals(components.get(1).getParameters().get(1).getParameterName())
+                        && "Dec 11th 2026".equals(components.get(1).getParameters().get(1).getText()))
+        );
+    }
 }

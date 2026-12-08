@@ -2,6 +2,8 @@ package com.app.eventmanagmentsystem.controller;
 
 import com.app.eventmanagmentsystem.payload.ApiResponse;
 import com.app.eventmanagmentsystem.payload.whatsapp.BotsenseTemplateItem;
+import com.app.eventmanagmentsystem.payload.whatsapp.SendWhatsAppTemplateRequest;
+import com.app.eventmanagmentsystem.payload.whatsapp.SendWhatsAppTemplateResponse;
 import com.app.eventmanagmentsystem.payload.whatsapp.UpdateWhatsAppSettingsRequest;
 import com.app.eventmanagmentsystem.payload.whatsapp.WhatsAppOutboxResponse;
 import com.app.eventmanagmentsystem.payload.whatsapp.WhatsAppSettingsResponse;
@@ -9,11 +11,13 @@ import com.app.eventmanagmentsystem.repository.WhatsAppOutboxRepository;
 import com.app.eventmanagmentsystem.model.WhatsAppOutbox;
 import com.app.eventmanagmentsystem.model.enums.WhatsAppNotificationType;
 import com.app.eventmanagmentsystem.model.enums.WhatsAppOutboxStatus;
+import com.app.eventmanagmentsystem.service.impl.WhatsAppNotificationService;
 import com.app.eventmanagmentsystem.service.impl.WhatsAppSettingsService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.persistence.criteria.Predicate;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.Page;
@@ -21,6 +25,7 @@ import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.domain.Sort;
 import org.springframework.data.jpa.domain.Specification;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -38,6 +43,7 @@ import java.util.UUID;
 public class WhatsAppSettingsController {
 
     private final WhatsAppSettingsService settingsService;
+    private final WhatsAppNotificationService notificationService;
     private final com.app.eventmanagmentsystem.service.impl.WhatsAppOutboxProcessor outboxProcessor;
     private final WhatsAppOutboxRepository outboxRepository;
 
@@ -66,11 +72,52 @@ public class WhatsAppSettingsController {
         return ResponseEntity.ok(ApiResponse.success("Connection test completed", settingsService.testConnection()));
     }
 
-    @Operation(summary = "List approved WhatsApp templates", description = "Retrieves all approved templates from Botsense for admin mapping.")
+    @Operation(summary = "List approved WhatsApp templates", description = "Retrieves all approved templates from Botsense for admin mapping and dispatch.")
     @GetMapping("/templates")
-    @PreAuthorize("hasAuthority('WHATSAPP_TEMPLATE_VIEW')")
+    @PreAuthorize("hasAnyAuthority('WHATSAPP_TEMPLATE_VIEW', 'WHATSAPP_MESSAGE_SEND', 'WHATSAPP_CONFIG_MANAGE')")
     public ResponseEntity<ApiResponse<List<BotsenseTemplateItem>>> listTemplates() {
         return ResponseEntity.ok(ApiResponse.success(settingsService.getAvailableTemplates()));
+    }
+
+    @Operation(summary = "Send or resend an approved WhatsApp template message via Botsense",
+               description = "Dispatches a Meta-approved WhatsApp template directly through the Botsense API to a recipient number and logs the result.")
+    @PostMapping("/send-template")
+    @PreAuthorize("hasAnyAuthority('WHATSAPP_MESSAGE_SEND', 'WHATSAPP_CONFIG_MANAGE')")
+    public ResponseEntity<ApiResponse<SendWhatsAppTemplateResponse>> sendTemplateMessage(
+            @Valid @RequestBody SendWhatsAppTemplateRequest request,
+            @AuthenticationPrincipal UserDetails userDetails,
+            HttpServletRequest httpRequest) {
+        String operator = userDetails != null ? userDetails.getUsername() : "admin";
+        String requestBaseUrl = resolvePublicBaseUrl(httpRequest);
+        SendWhatsAppTemplateResponse response = notificationService.sendApprovedTemplateMessage(
+                request, operator, requestBaseUrl);
+        if (response.isSuccess()) {
+            return ResponseEntity.ok(ApiResponse.success("WhatsApp template message sent via Botsense", response));
+        }
+        String errMsg = response.getErrorMessage() != null
+                ? response.getErrorMessage()
+                : "Botsense failed to send WhatsApp template message";
+        return ResponseEntity.status(HttpStatus.BAD_GATEWAY)
+                .body(ApiResponse.<SendWhatsAppTemplateResponse>builder()
+                        .success(false)
+                        .message(errMsg)
+                        .data(response)
+                        .build());
+    }
+
+    private String resolvePublicBaseUrl(HttpServletRequest req) {
+        if (req == null) return null;
+        String proto = req.getHeader("X-Forwarded-Proto");
+        String scheme = (proto != null && !proto.isBlank()) ? proto.split(",")[0].trim() : req.getScheme();
+        String hostHeader = req.getHeader("X-Forwarded-Host");
+        if (hostHeader != null && !hostHeader.isBlank()) {
+            return scheme + "://" + hostHeader.split(",")[0].trim();
+        }
+        String host = req.getServerName();
+        int port = req.getServerPort();
+        boolean isStandardPort = ("http".equalsIgnoreCase(scheme) && port == 80)
+                || ("https".equalsIgnoreCase(scheme) && port == 443);
+        return isStandardPort ? (scheme + "://" + host) : (scheme + "://" + host + ":" + port);
     }
 
     @Operation(summary = "Retry failed WhatsApp outbox messages", description = "Safely re-queues failed messages for redelivery after template payload correction, with deduplication checks.")

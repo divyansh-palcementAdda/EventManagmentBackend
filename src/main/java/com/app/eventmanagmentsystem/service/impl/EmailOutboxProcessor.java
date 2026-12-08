@@ -73,8 +73,16 @@ public class EmailOutboxProcessor {
             return;
         }
 
-        for (EmailOutbox record : pending) {
-            attemptDelivery(record);
+        for (int i = 0; i < pending.size(); i++) {
+            attemptDelivery(pending.get(i));
+            if (i + 1 < pending.size()) {
+                try {
+                    Thread.sleep(200);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
         }
     }
 
@@ -166,7 +174,12 @@ public class EmailOutboxProcessor {
 
         // Add inline images with Content-ID matching cid: in the HTML body
         byte[] rcfPassImgBytes = rcfEmailPassService.renderRcfEmailPassImage(snapshot);
-        helper.addInline("rcfPassImage", new ByteArrayResource(rcfPassImgBytes), "image/png");
+        boolean isPng = rcfPassImgBytes.length >= 4
+                && rcfPassImgBytes[0] == (byte) 0x89
+                && rcfPassImgBytes[1] == 0x50
+                && rcfPassImgBytes[2] == 0x4E
+                && rcfPassImgBytes[3] == 0x47;
+        helper.addInline("rcfPassImage", new ByteArrayResource(rcfPassImgBytes), isPng ? "image/png" : "image/jpeg");
 
         byte[] qrBytes = rcfEmailPassService.generateStandaloneQrPng(snapshot);
         helper.addInline("passQrCode", new ByteArrayResource(qrBytes), "image/png");

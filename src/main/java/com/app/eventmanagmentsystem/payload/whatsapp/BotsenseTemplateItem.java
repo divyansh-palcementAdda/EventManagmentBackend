@@ -30,6 +30,9 @@ public class BotsenseTemplateItem {
     @JsonProperty("header_type")
     private String headerType;
 
+    @JsonProperty("parameter_format")
+    private String parameterFormat;
+
     private String footer;
 
     private List<Map<String, Object>> buttons;

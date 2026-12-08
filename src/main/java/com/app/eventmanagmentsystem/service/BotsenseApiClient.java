@@ -131,16 +131,20 @@ public class BotsenseApiClient {
 
     @SuppressWarnings("unchecked")
     private BotsenseTemplateItem mapToTemplate(Map<String, Object> map) {
+        Object rawTemplateType = map.get("template_type") != null ? map.get("template_type") : map.get("templateType");
+        Object rawHeaderType = map.get("header_type") != null ? map.get("header_type") : map.get("headerType");
+        Object rawParamFormat = map.get("parameter_format") != null ? map.get("parameter_format") : map.get("parameterFormat");
         return BotsenseTemplateItem.builder()
                 .id(map.get("id") != null ? map.get("id").toString() : null)
                 .name(map.get("name") != null ? map.get("name").toString() : null)
                 .category(map.get("category") != null ? map.get("category").toString() : null)
                 .language(map.get("language") != null ? map.get("language").toString() : null)
                 .status(map.get("status") != null ? map.get("status").toString() : null)
-                .templateType(map.get("template_type") != null ? map.get("template_type").toString() : null)
+                .templateType(rawTemplateType != null ? rawTemplateType.toString() : null)
                 .body(map.get("body") != null ? map.get("body").toString() : null)
                 .header(map.get("header") != null ? map.get("header").toString() : null)
-                .headerType(map.get("header_type") != null ? map.get("header_type").toString() : null)
+                .headerType(rawHeaderType != null ? rawHeaderType.toString() : null)
+                .parameterFormat(rawParamFormat != null ? rawParamFormat.toString() : null)
                 .footer(map.get("footer") != null ? map.get("footer").toString() : null)
                 .buttons(map.get("buttons") instanceof List ? (List<Map<String, Object>>) map.get("buttons") : null)
                 .components(map.get("components") instanceof List ? (List<Map<String, Object>>) map.get("components") : null)
