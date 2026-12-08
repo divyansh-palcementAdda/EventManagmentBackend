@@ -131,24 +131,79 @@ public class BotsenseApiClient {
 
     @SuppressWarnings("unchecked")
     private BotsenseTemplateItem mapToTemplate(Map<String, Object> map) {
-        Object rawTemplateType = map.get("template_type") != null ? map.get("template_type") : map.get("templateType");
-        Object rawHeaderType = map.get("header_type") != null ? map.get("header_type") : map.get("headerType");
-        Object rawParamFormat = map.get("parameter_format") != null ? map.get("parameter_format") : map.get("parameterFormat");
+        Object rawTemplateType = firstNonNull(map, "template_type", "templateType", "type");
+        Object rawHeaderType = firstNonNull(map, "header_type", "headerType", "header_format", "headerFormat", "media_type", "mediaType");
+        Object rawParamFormat = firstNonNull(map, "parameter_format", "parameterFormat");
+
+        Object rawHeaderObj = firstNonNull(map, "header", "header_text", "headerText");
+        String headerText = null;
+        if (rawHeaderObj instanceof Map) {
+            Map<String, Object> headerMap = (Map<String, Object>) rawHeaderObj;
+            Object nestedType = firstNonNull(headerMap, "format", "type", "header_type", "headerType", "sub_type");
+            if (rawHeaderType == null && nestedType != null) {
+                rawHeaderType = nestedType;
+            }
+            Object nestedText = firstNonNull(headerMap, "text", "header_text", "headerText");
+            if (nestedText != null) {
+                headerText = nestedText.toString();
+            }
+        } else if (rawHeaderObj != null) {
+            headerText = rawHeaderObj.toString();
+        }
+
+        if (rawHeaderType == null) {
+            if (firstNonNull(map, "header_handle", "headerHandle", "header_url", "headerUrl", "media_url", "mediaUrl") != null) {
+                rawHeaderType = "IMAGE";
+            } else if (map.get("example") instanceof Map<?, ?> topExample && topExample.get("header_handle") != null) {
+                rawHeaderType = "IMAGE";
+            }
+        }
+
+        Object rawLangObj = map.get("language");
+        String language = null;
+        if (rawLangObj instanceof Map) {
+            Object codeObj = ((Map<String, Object>) rawLangObj).get("code");
+            language = codeObj != null ? codeObj.toString() : null;
+        } else if (rawLangObj != null) {
+            language = rawLangObj.toString();
+        }
+
+        Object rawBodyObj = firstNonNull(map, "body", "body_text", "bodyText");
+        String bodyText = null;
+        if (rawBodyObj instanceof Map) {
+            Object nestedBody = ((Map<String, Object>) rawBodyObj).get("text");
+            bodyText = nestedBody != null ? nestedBody.toString() : null;
+        } else if (rawBodyObj != null) {
+            bodyText = rawBodyObj.toString();
+        }
+
         return BotsenseTemplateItem.builder()
                 .id(map.get("id") != null ? map.get("id").toString() : null)
                 .name(map.get("name") != null ? map.get("name").toString() : null)
                 .category(map.get("category") != null ? map.get("category").toString() : null)
-                .language(map.get("language") != null ? map.get("language").toString() : null)
+                .language(language)
                 .status(map.get("status") != null ? map.get("status").toString() : null)
                 .templateType(rawTemplateType != null ? rawTemplateType.toString() : null)
-                .body(map.get("body") != null ? map.get("body").toString() : null)
-                .header(map.get("header") != null ? map.get("header").toString() : null)
+                .body(bodyText)
+                .header(headerText)
                 .headerType(rawHeaderType != null ? rawHeaderType.toString() : null)
                 .parameterFormat(rawParamFormat != null ? rawParamFormat.toString() : null)
                 .footer(map.get("footer") != null ? map.get("footer").toString() : null)
                 .buttons(map.get("buttons") instanceof List ? (List<Map<String, Object>>) map.get("buttons") : null)
                 .components(map.get("components") instanceof List ? (List<Map<String, Object>>) map.get("components") : null)
+                .rawTemplateData(map)
                 .build();
+    }
+
+    private Object firstNonNull(Map<String, Object> map, String... keys) {
+        if (map == null || keys == null) return null;
+        for (String key : keys) {
+            Object val = map.get(key);
+            if (val != null) {
+                return val;
+            }
+        }
+        return null;
     }
 
     /**
@@ -211,7 +266,7 @@ public class BotsenseApiClient {
                 .template(BotsenseMessageRequest.TemplateContent.builder()
                         .name(templateName)
                         .language(lang)
-                        .components(components)
+                        .components(components != null && !components.isEmpty() ? components : null)
                         .build())
                 .build();
 
@@ -277,7 +332,12 @@ public class BotsenseApiClient {
                 return filename != null ? filename : "document.pdf";
             }
         };
-        body.add("file", resource);
+        HttpHeaders partHeaders = new HttpHeaders();
+        if (mimeType != null && !mimeType.isBlank()) {
+            partHeaders.setContentType(MediaType.parseMediaType(mimeType));
+        }
+        HttpEntity<ByteArrayResource> filePart = new HttpEntity<>(resource, partHeaders);
+        body.add("file", filePart);
 
         HttpEntity<MultiValueMap<String, Object>> entity = new HttpEntity<>(body, headers);
 
@@ -289,8 +349,15 @@ public class BotsenseApiClient {
                     new ParameterizedTypeReference<>() {}
             );
 
-            if (response.getBody() != null && response.getBody().get("id") != null) {
-                return response.getBody().get("id").toString();
+            Map<String, Object> respBody = response.getBody();
+            if (respBody != null) {
+                if (respBody.get("id") != null) {
+                    return respBody.get("id").toString();
+                }
+                Object nestedData = respBody.get("data");
+                if (nestedData instanceof Map<?, ?> dataMap && dataMap.get("id") != null) {
+                    return dataMap.get("id").toString();
+                }
             }
             throw new RuntimeException("Media upload response did not include media ID");
         } catch (Exception e) {
@@ -301,7 +368,7 @@ public class BotsenseApiClient {
 
     private BotsenseMessageResponse sendRawMessage(BotsenseMessageRequest request) {
         if (!isConfigured()) {
-            log.warn("Botsense API key or from_number_id not configured — suppressing outbound message to {}", request.getTo());
+            log.warn("Botsense API key or from_number_id not configured — suppressing outbound message to {}", maskPhone(request.getTo()));
             return BotsenseMessageResponse.builder()
                     .object("error")
                     .error(new BotsenseMessageResponse.ErrorDetails("Botsense API not configured", "CONFIGURATION_ERROR", 500, null))
@@ -316,8 +383,8 @@ public class BotsenseApiClient {
 
         try {
             if (log.isInfoEnabled()) {
-                String payloadJson = objectMapper.writeValueAsString(request);
-                log.info("Botsense outbound [{}] request to {}: {}", request.getType(), maskPhone(request.getTo()), payloadJson);
+                String sanitizedPayloadJson = objectMapper.writeValueAsString(sanitizeRequestForLog(request));
+                log.info("Botsense outbound [{}] request (sanitized) to {}: {}", request.getType(), maskPhone(request.getTo()), sanitizedPayloadJson);
             }
             ResponseEntity<BotsenseMessageResponse> response = getRestTemplate().exchange(
                     url,
@@ -325,7 +392,13 @@ public class BotsenseApiClient {
                     entity,
                     BotsenseMessageResponse.class
             );
-            return response.getBody();
+            BotsenseMessageResponse body = response.getBody();
+            if (log.isInfoEnabled()) {
+                String respJson = body != null ? objectMapper.writeValueAsString(body) : "null";
+                log.info("Botsense outbound [{}] HTTP {} response for {}: {}",
+                        request.getType(), response.getStatusCode().value(), maskPhone(request.getTo()), respJson);
+            }
+            return body;
         } catch (HttpStatusCodeException e) {
             int statusCode = e.getStatusCode().value();
             String responseBody = e.getResponseBodyAsString();
@@ -476,5 +549,79 @@ public class BotsenseApiClient {
     public static String maskPhone(String phone) {
         if (phone == null || phone.length() < 6) return "****";
         return phone.substring(0, 3) + "****" + phone.substring(phone.length() - 3);
+    }
+
+    /**
+     * Produces a redacted log-safe representation of an outbound Botsense request:
+     * keeps serialized template structure (template name, language, component types,
+     * parameter types/names/counts, and token-free image path) while redacting
+     * complete recipient numbers, OTPs, text PII, and query tokens.
+     */
+    public Map<String, Object> sanitizeRequestForLog(BotsenseMessageRequest request) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        if (request == null) return out;
+        out.put("to", maskPhone(request.getTo()));
+        out.put("type", request.getType());
+        if (request.getFromNumberId() != null) {
+            out.put("from_number_id", request.getFromNumberId());
+        }
+        if (request.getTemplate() != null) {
+            BotsenseMessageRequest.TemplateContent tpl = request.getTemplate();
+            Map<String, Object> tplMap = new LinkedHashMap<>();
+            tplMap.put("name", tpl.getName());
+            tplMap.put("language", tpl.getLanguage());
+            if (tpl.getComponents() != null) {
+                List<Map<String, Object>> compList = new ArrayList<>();
+                for (BotsenseMessageRequest.Component comp : tpl.getComponents()) {
+                    Map<String, Object> compMap = new LinkedHashMap<>();
+                    compMap.put("type", comp.getType());
+                    if (comp.getSubType() != null) compMap.put("sub_type", comp.getSubType());
+                    if (comp.getIndex() != null) compMap.put("index", comp.getIndex());
+                    if (comp.getParameters() != null) {
+                        List<Map<String, Object>> paramList = new ArrayList<>();
+                        for (BotsenseMessageRequest.Parameter p : comp.getParameters()) {
+                            Map<String, Object> pMap = new LinkedHashMap<>();
+                            pMap.put("type", p.getType());
+                            if (p.getParameterName() != null) pMap.put("parameter_name", p.getParameterName());
+                            if (p.getText() != null) {
+                                pMap.put("text", "<redacted:len=" + p.getText().length() + ">");
+                            }
+                            if (p.getImage() != null) {
+                                Map<String, Object> mediaMap = new LinkedHashMap<>();
+                                if (p.getImage().getId() != null) mediaMap.put("id", p.getImage().getId());
+                                if (p.getImage().getLink() != null) mediaMap.put("link", sanitizeUrlForLog(p.getImage().getLink()));
+                                pMap.put("image", mediaMap);
+                            }
+                            if (p.getVideo() != null) {
+                                Map<String, Object> mediaMap = new LinkedHashMap<>();
+                                if (p.getVideo().getId() != null) mediaMap.put("id", p.getVideo().getId());
+                                if (p.getVideo().getLink() != null) mediaMap.put("link", sanitizeUrlForLog(p.getVideo().getLink()));
+                                pMap.put("video", mediaMap);
+                            }
+                            if (p.getDocument() != null) {
+                                Map<String, Object> docMap = new LinkedHashMap<>();
+                                if (p.getDocument().getId() != null) docMap.put("id", p.getDocument().getId());
+                                if (p.getDocument().getLink() != null) docMap.put("link", sanitizeUrlForLog(p.getDocument().getLink()));
+                                pMap.put("document", docMap);
+                            }
+                            paramList.add(pMap);
+                        }
+                        compMap.put("parameters", paramList);
+                    }
+                    compList.add(compMap);
+                }
+                tplMap.put("components", compList);
+            }
+            out.put("template", tplMap);
+        }
+        return out;
+    }
+
+    public static String sanitizeUrlForLog(String rawUrl) {
+        if (rawUrl == null || rawUrl.isBlank()) return "";
+        int qIdx = rawUrl.indexOf('?');
+        String withoutQuery = qIdx >= 0 ? rawUrl.substring(0, qIdx) : rawUrl;
+        int fIdx = withoutQuery.indexOf('#');
+        return fIdx >= 0 ? withoutQuery.substring(0, fIdx) : withoutQuery;
     }
 }

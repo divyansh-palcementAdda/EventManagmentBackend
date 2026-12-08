@@ -69,6 +69,22 @@ public class WhatsAppNotificationSettings {
     @Builder.Default
     private int reminderLeadHours = 24;
 
+    @Column(name = "certificate_notification_enabled", nullable = false)
+    @Builder.Default
+    private boolean certificateNotificationEnabled = false;
+
+    @Column(name = "certificate_template_name", nullable = false, length = 100)
+    @Builder.Default
+    private String certificateTemplateName = "rcf_certificate_01";
+
+    @Column(name = "certificate_template_language", nullable = false, length = 10)
+    @Builder.Default
+    private String certificateTemplateLanguage = "en";
+
+    @Column(name = "certificate_delay_minutes", nullable = false)
+    @Builder.Default
+    private int certificateDelayMinutes = 60;
+
     @Column(name = "updated_at")
     private Instant updatedAt;
 

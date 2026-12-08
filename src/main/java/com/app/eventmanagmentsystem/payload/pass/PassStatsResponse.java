@@ -26,6 +26,9 @@ public class PassStatsResponse {
     private final long checkedInCount;
     private final long goodiesProvidedCount;
     private final long goodiesNotProvidedCount;
+    private final long totalUniqueAttendeesCheckedIn;
+    private final long uniqueAttendeesWithGoodies;
+    private final long uniqueAttendeesWithoutGoodies;
     private final Map<String, CategoryStats> categoryStats;
     private final List<CategoryStats> categories;
     private final List<EventDayStats> dayStats;

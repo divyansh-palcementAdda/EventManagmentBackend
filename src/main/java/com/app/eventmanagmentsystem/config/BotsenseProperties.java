@@ -53,4 +53,37 @@ public class BotsenseProperties {
      * Default: https://event.areyoureporting.com
      */
     private String mediaPublicBaseUrl = "https://event.areyoureporting.com";
+
+    /**
+     * Optional explicit environment/property override for pass activation template name.
+     * When non-blank, overrides DB settings (configSource=ENV_OVERRIDE).
+     * When blank, WhatsAppNotificationSettings DB table is authoritative (default: rcf_activation_01).
+     */
+    private String passActivationTemplateName = "";
+
+    /**
+     * Pass activation template language (used for initial seeding or ENV_OVERRIDE).
+     */
+    private String passActivationTemplateLanguage = "en";
+
+    /**
+     * Explicit header type override for pass activation template:
+     * AUTO (default - inspect live template schema), IMAGE, NONE, TEXT, DOCUMENT, VIDEO.
+     */
+    private String passActivationHeaderType = "AUTO";
+
+    /**
+     * Monotonic configuration version tag included in WhatsApp dispatch diagnostics.
+     */
+    private String templateConfigVersion = "v2";
+
+    /**
+     * Approved WhatsApp DOCUMENT-header template name for participation certificate delivery.
+     */
+    private String certificateTemplateName = "";
+
+    /**
+     * Approved certificate template language code.
+     */
+    private String certificateTemplateLanguage = "en";
 }

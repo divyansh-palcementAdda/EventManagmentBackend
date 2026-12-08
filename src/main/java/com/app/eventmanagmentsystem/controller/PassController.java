@@ -127,6 +127,7 @@ public class PassController {
                 }
                 return ResponseEntity.ok()
                                 .contentType(MediaType.IMAGE_PNG)
+                                .contentLength(imageBytes.length)
                                 .header(HttpHeaders.CONTENT_DISPOSITION, "inline; filename=\"pass-" + passId + ".png\"")
                                 .header(HttpHeaders.CACHE_CONTROL, "public, max-age=86400")
                                 .body(imageBytes);
@@ -143,6 +144,7 @@ public class PassController {
                 }
                 return ResponseEntity.ok()
                                 .contentType(MediaType.IMAGE_PNG)
+                                .contentLength(imageBytes.length)
                                 .header(HttpHeaders.CONTENT_DISPOSITION, "inline; filename=\"rcf-wa-pass-" + passId + ".png\"")
                                 .header(HttpHeaders.CACHE_CONTROL, "public, max-age=86400")
                                 .body(imageBytes);

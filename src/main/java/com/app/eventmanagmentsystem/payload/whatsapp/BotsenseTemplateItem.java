@@ -1,5 +1,6 @@
 package com.app.eventmanagmentsystem.payload.whatsapp;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import lombok.*;
@@ -37,4 +38,7 @@ public class BotsenseTemplateItem {
 
     private List<Map<String, Object>> buttons;
     private List<Map<String, Object>> components;
+
+    @JsonIgnore
+    private Map<String, Object> rawTemplateData;
 }

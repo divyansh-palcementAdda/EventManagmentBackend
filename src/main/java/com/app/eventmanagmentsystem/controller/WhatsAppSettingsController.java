@@ -2,6 +2,7 @@ package com.app.eventmanagmentsystem.controller;
 
 import com.app.eventmanagmentsystem.payload.ApiResponse;
 import com.app.eventmanagmentsystem.payload.whatsapp.BotsenseTemplateItem;
+import com.app.eventmanagmentsystem.payload.whatsapp.CertificateDeliveryJobResponse;
 import com.app.eventmanagmentsystem.payload.whatsapp.SendWhatsAppTemplateRequest;
 import com.app.eventmanagmentsystem.payload.whatsapp.SendWhatsAppTemplateResponse;
 import com.app.eventmanagmentsystem.payload.whatsapp.UpdateWhatsAppSettingsRequest;
@@ -11,6 +12,7 @@ import com.app.eventmanagmentsystem.repository.WhatsAppOutboxRepository;
 import com.app.eventmanagmentsystem.model.WhatsAppOutbox;
 import com.app.eventmanagmentsystem.model.enums.WhatsAppNotificationType;
 import com.app.eventmanagmentsystem.model.enums.WhatsAppOutboxStatus;
+import com.app.eventmanagmentsystem.service.impl.CertificateDeliveryService;
 import com.app.eventmanagmentsystem.service.impl.WhatsAppNotificationService;
 import com.app.eventmanagmentsystem.service.impl.WhatsAppSettingsService;
 import io.swagger.v3.oas.annotations.Operation;
@@ -46,6 +48,7 @@ public class WhatsAppSettingsController {
     private final WhatsAppNotificationService notificationService;
     private final com.app.eventmanagmentsystem.service.impl.WhatsAppOutboxProcessor outboxProcessor;
     private final WhatsAppOutboxRepository outboxRepository;
+    private final CertificateDeliveryService certificateDeliveryService;
 
     @Operation(summary = "Get WhatsApp integration settings", description = "Retrieves master and independent feature toggles (OTP, Pass Activation, Reminders) and template mappings.")
     @GetMapping("/settings")
@@ -107,17 +110,47 @@ public class WhatsAppSettingsController {
 
     private String resolvePublicBaseUrl(HttpServletRequest req) {
         if (req == null) return null;
-        String proto = req.getHeader("X-Forwarded-Proto");
-        String scheme = (proto != null && !proto.isBlank()) ? proto.split(",")[0].trim() : req.getScheme();
-        String hostHeader = req.getHeader("X-Forwarded-Host");
-        if (hostHeader != null && !hostHeader.isBlank()) {
-            return scheme + "://" + hostHeader.split(",")[0].trim();
+        String forwardedProto = req.getHeader("X-Forwarded-Proto");
+        boolean hasForwardedProto = forwardedProto != null && !forwardedProto.isBlank();
+        String scheme = hasForwardedProto
+                ? forwardedProto.split(",")[0].trim().toLowerCase()
+                : req.getScheme().toLowerCase();
+
+        String forwardedHost = req.getHeader("X-Forwarded-Host");
+        if (forwardedHost != null && !forwardedHost.isBlank()) {
+            return scheme + "://" + normalizeHostForScheme(forwardedHost.split(",")[0].trim(), scheme);
         }
+
+        String hostHeader = req.getHeader("Host");
+        if (hostHeader != null && !hostHeader.isBlank()) {
+            return scheme + "://" + normalizeHostForScheme(hostHeader.split(",")[0].trim(), scheme);
+        }
+
         String host = req.getServerName();
+        String forwardedPort = req.getHeader("X-Forwarded-Port");
         int port = req.getServerPort();
-        boolean isStandardPort = ("http".equalsIgnoreCase(scheme) && port == 80)
-                || ("https".equalsIgnoreCase(scheme) && port == 443);
-        return isStandardPort ? (scheme + "://" + host) : (scheme + "://" + host + ":" + port);
+        if (forwardedPort != null && !forwardedPort.isBlank()) {
+            try {
+                port = Integer.parseInt(forwardedPort.split(",")[0].trim());
+            } catch (NumberFormatException ignored) {}
+        } else if (hasForwardedProto) {
+            port = "https".equals(scheme) ? 443 : 80;
+        }
+
+        boolean omitPort = port <= 0
+                || ("http".equals(scheme) && (port == 80 || port == 443))
+                || ("https".equals(scheme) && (port == 443 || port == 80));
+        return omitPort ? (scheme + "://" + host) : (scheme + "://" + host + ":" + port);
+    }
+
+    private String normalizeHostForScheme(String hostWithOptionalPort, String scheme) {
+        if (hostWithOptionalPort == null) return "";
+        String trimmed = hostWithOptionalPort.trim();
+        if (trimmed.endsWith(":80") || ("https".equals(scheme) && trimmed.endsWith(":443"))
+                || ("http".equals(scheme) && trimmed.endsWith(":443"))) {
+            return trimmed.substring(0, trimmed.lastIndexOf(':'));
+        }
+        return trimmed;
     }
 
     @Operation(summary = "Retry failed WhatsApp outbox messages", description = "Safely re-queues failed messages for redelivery after template payload correction, with deduplication checks.")
@@ -194,6 +227,36 @@ public class WhatsAppSettingsController {
                 .orElseThrow(() -> new IllegalArgumentException("Outbox record not found: " + outboxId));
         outboxProcessor.reconcileRecord(item);
         return ResponseEntity.ok(ApiResponse.success("Reconciliation completed", toOutboxResponse(item)));
+    }
+
+    @Operation(summary = "List participation certificate delivery jobs",
+               description = "Retrieves paginated 1-hour delayed certificate jobs with independent Email and WhatsApp channel statuses.")
+    @GetMapping("/certificates")
+    @PreAuthorize("hasAuthority('WHATSAPP_CONFIG_VIEW')")
+    public ResponseEntity<ApiResponse<Page<CertificateDeliveryJobResponse>>> listCertificateJobs(
+            @RequestParam(required = false) UUID eventId,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "20") int size) {
+        Pageable pageable = PageRequest.of(Math.max(0, page), Math.min(100, Math.max(1, size)),
+                Sort.by(Sort.Direction.DESC, "createdAt"));
+        Page<CertificateDeliveryJobResponse> result = certificateDeliveryService
+                .listCertificateJobs(eventId, pageable)
+                .map(CertificateDeliveryJobResponse::fromEntity);
+        return ResponseEntity.ok(ApiResponse.success(result));
+    }
+
+    @Operation(summary = "Manually resend pending/failed certificate delivery",
+               description = "Re-queues only incomplete channels without duplicating already-sent channels.")
+    @PostMapping("/certificates/{jobId}/resend")
+    @PreAuthorize("hasAuthority('WHATSAPP_CONFIG_MANAGE')")
+    public ResponseEntity<ApiResponse<CertificateDeliveryJobResponse>> resendCertificate(
+            @Parameter(description = "Certificate job UUID") @PathVariable UUID jobId,
+            @RequestParam(defaultValue = "false") boolean includeWhatsAppIfUnknown,
+            @AuthenticationPrincipal UserDetails userDetails) {
+        String operator = userDetails != null ? userDetails.getUsername() : "admin";
+        CertificateDeliveryJobResponse response = CertificateDeliveryJobResponse.fromEntity(
+                certificateDeliveryService.adminResendCertificate(jobId, includeWhatsAppIfUnknown, operator));
+        return ResponseEntity.ok(ApiResponse.success("Certificate delivery re-queued by " + operator, response));
     }
 
     private WhatsAppOutboxResponse toOutboxResponse(WhatsAppOutbox o) {

@@ -47,6 +47,9 @@ public class CheckInManifestResponse {
         private final List<UUID> validDayIds;
         private final List<UUID> checkedInDayIds;
         private final List<UUID> goodiesProvidedDayIds;
+        private final Boolean goodiesAlreadyProvidedForAttendee;
+        private final Instant attendeeGoodiesProvidedAt;
+        private final String attendeeGoodiesProvidedByName;
         private final Instant updatedAt;
     }
 }

@@ -16,6 +16,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.PessimisticLockingFailureException;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
@@ -49,6 +50,9 @@ public class CheckInService {
     private final EventPassRepository passRepository;
     private final CheckInRepository checkInRepository;
     private final CheckInIdempotencyRepository idempotencyRepository;
+    private final AttendeeRepository attendeeRepository;
+    private final EventGoodiesRepository eventGoodiesRepository;
+    private final CertificateDeliveryService certificateDeliveryService;
     private final EventGatekeeperRepository gatekeeperRepository;
     private final EventRepository eventRepository;
     private final EventDayRepository eventDayRepository;
@@ -166,11 +170,21 @@ public class CheckInService {
             }
         }
 
+        EventGoodiesIssuance priorGoodies = resolveExistingGoodiesForEvent(event.getId(), attendeeId, pass.getId());
+        boolean goodiesAlreadyProvided = priorGoodies != null;
+
         // Check Existing Check-In for this event day
         if (eventDay != null) {
             Optional<CheckIn> existingCheckIn = checkInRepository.findByPassIdAndEventDayId(pass.getId(), eventDay.getId());
             if (existingCheckIn.isPresent()) {
                 CheckIn ci = existingCheckIn.get();
+                boolean anyGoodies = ci.isGoodiesProvided() || goodiesAlreadyProvided;
+                Instant goodiesAt = ci.isGoodiesProvided()
+                        ? ci.getGoodiesProvidedAt()
+                        : (priorGoodies != null ? priorGoodies.getProvidedAt() : null);
+                String goodiesBy = ci.isGoodiesProvided()
+                        ? ci.getGoodiesProvidedByName()
+                        : (priorGoodies != null ? priorGoodies.getProvidedByName() : null);
                 return builder
                         .valid(true)
                         .eligibleForCheckIn(false)
@@ -180,9 +194,13 @@ public class CheckInService {
                         .checkedInAt(ci.getCheckedInAt())
                         .checkedInByName(ci.getCheckedInByName())
                         .goodiesProvided(ci.isGoodiesProvided())
-                        .goodiesProvidedAt(ci.getGoodiesProvidedAt())
-                        .goodiesProvidedByName(ci.getGoodiesProvidedByName())
-                        .message("Pass has already been checked in for " + eventDay.getLabel() + ".")
+                        .goodiesAlreadyProvided(anyGoodies)
+                        .goodiesProvidedAt(goodiesAt)
+                        .goodiesProvidedByName(goodiesBy)
+                        .message("Pass has already been checked in for " + eventDay.getLabel() + "."
+                                + (goodiesAlreadyProvided && !ci.isGoodiesProvided()
+                                        ? " Goodies were already provided earlier in this event."
+                                        : ""))
                         .build();
             }
         }
@@ -195,7 +213,12 @@ public class CheckInService {
                 .checkInStatus("NOT_CHECKED_IN")
                 .alreadyCheckedIn(false)
                 .goodiesProvided(false)
-                .message("Pass is valid and ready for check-in.")
+                .goodiesAlreadyProvided(goodiesAlreadyProvided)
+                .goodiesProvidedAt(priorGoodies != null ? priorGoodies.getProvidedAt() : null)
+                .goodiesProvidedByName(priorGoodies != null ? priorGoodies.getProvidedByName() : null)
+                .message(goodiesAlreadyProvided
+                        ? "Pass is valid and ready for check-in. Goodies already provided to this attendee earlier in this event."
+                        : "Pass is valid and ready for check-in.")
                 .build();
     }
 
@@ -318,6 +341,9 @@ public class CheckInService {
         }
 
         Attendee attendee = pass.getAttendee();
+        if (attendee != null && attendee.getId() != null) {
+            attendee = attendeeRepository.findByIdForUpdate(attendee.getId()).orElse(attendee);
+        }
 
         // 6. Resolve EventDay and validate multi-day validity
         EventDay eventDay = resolveEventDay(pass.getEvent(), request.getEventDayId());
@@ -336,6 +362,11 @@ public class CheckInService {
             throw new PassAlreadyCheckedInException("Pass has already been checked in for " + eventDay.getLabel());
         }
 
+        // 7b. Enforce strictly one goodies issuance per attendee per event without blocking check-in
+        EventGoodiesIssuance priorGoodies = resolveExistingGoodiesForEventWithLock(
+                pass.getEvent().getId(), attendee != null ? attendee.getId() : null, pass.getId());
+        boolean goodiesAlreadyProvided = priorGoodies != null;
+
         // 8. Commit CheckIn record using authoritative server timestamp & authenticated actor
         Instant now = Instant.now();
         CheckIn checkIn = new CheckIn();
@@ -351,9 +382,10 @@ public class CheckInService {
         checkIn.setOfflineOperationId(trimToMax(request.getOperationId() != null ? request.getOperationId() : idemKey, 100));
         checkIn.setScannedAt(request.getScannedAt());
 
-        boolean goodies = Boolean.TRUE.equals(request.getGoodiesProvided());
-        checkIn.setGoodiesProvided(goodies);
-        if (goodies) {
+        boolean requestedGoodies = Boolean.TRUE.equals(request.getGoodiesProvided());
+        boolean grantGoodies = requestedGoodies && !goodiesAlreadyProvided;
+        checkIn.setGoodiesProvided(grantGoodies);
+        if (grantGoodies) {
             checkIn.setGoodiesProvidedAt(now);
             checkIn.setGoodiesProvidedById(actor.getUserId().toString());
             checkIn.setGoodiesProvidedByName(actor.getFullName());
@@ -370,14 +402,49 @@ public class CheckInService {
             throw new PassAlreadyCheckedInException("Pass has already been checked in for " + eventDay.getLabel());
         }
 
+        if (grantGoodies && attendee != null && attendee.getId() != null) {
+            EventGoodiesIssuance issuance = EventGoodiesIssuance.builder()
+                    .attendee(attendee)
+                    .event(pass.getEvent())
+                    .passId(pass.getId())
+                    .sourceCheckinId(saved.getId())
+                    .goodiesProvided(true)
+                    .providedAt(now)
+                    .providedById(actor.getUserId().toString())
+                    .providedByName(actor.getFullName())
+                    .createdAt(now)
+                    .build();
+            eventGoodiesRepository.saveAndFlush(issuance);
+        }
+
+        // Schedule 1-hour delayed participation certificate strictly upon genuine check-in commit
+        certificateDeliveryService.scheduleCertificateAfterCheckIn(saved, pass, attendee, eventDay);
+
         auditLogService.log("CHECKIN", "CheckIn", saved.getId().toString(),
                 pass.getEvent().getId().toString(), AuditOutcome.SUCCESS,
                 request.getRequestId() != null ? request.getRequestId() : idemKey,
                 "Pass checked in: " + pass.getPassNumber() + " for " + eventDay.getLabel()
-                        + (saved.isGoodiesProvided() ? " (Goodies Provided)" : " (No Goodies)")
+                        + (saved.isGoodiesProvided() ? " (Goodies Provided)"
+                                : (goodiesAlreadyProvided ? " (Goodies Already Provided Earlier)" : " (No Goodies)"))
                         + (request.getScannedAt() != null ? " [Offline Synced]" : ""));
 
         CheckInResponse response = toCheckInResponse(saved, pass, attendee, eventDay, actor, idemKey, false);
+        if (goodiesAlreadyProvided) {
+            response = response.toBuilder()
+                    .goodiesProvided(false)
+                    .goodiesAlreadyProvided(true)
+                    .goodiesProvidedAt(priorGoodies.getProvidedAt())
+                    .goodiesProvidedByName(priorGoodies.getProvidedByName())
+                    .message(requestedGoodies
+                            ? "Goodies already provided to this attendee for this event. Check-in completed."
+                            : "Check-in completed successfully. Goodies were already provided earlier.")
+                    .build();
+        } else {
+            response = response.toBuilder()
+                    .goodiesAlreadyProvided(false)
+                    .message(grantGoodies ? "Check-in completed and goodies issued." : "Check-in completed successfully.")
+                    .build();
+        }
 
         if (idemRecord != null) {
             idemRecord.setPassId(pass.getId());
@@ -611,12 +678,48 @@ public class CheckInService {
                 .orElseThrow(() -> new ResourceNotFoundException("CheckIn", checkInId.toString()));
         validateCheckInAccess(checkIn.getEvent().getId(), actor);
 
-        checkIn.setGoodiesProvided(goodiesProvided);
+        if (!goodiesProvided && !isAdminActor(actor)) {
+            throw new AccessDeniedException("Only administrators can revoke or reset goodies issuance.");
+        }
+
+        Attendee rawAttendee = checkIn.getAttendee();
+        final Attendee attendee = (rawAttendee != null && rawAttendee.getId() != null)
+                ? attendeeRepository.findByIdForUpdate(rawAttendee.getId()).orElse(rawAttendee)
+                : rawAttendee;
+
+        Instant now = Instant.now();
         if (goodiesProvided) {
-            checkIn.setGoodiesProvidedAt(Instant.now());
+            if (attendee != null && attendee.getId() != null) {
+                Optional<EventGoodiesIssuance> existingOpt = eventGoodiesRepository
+                        .findByAttendeeIdAndEventIdForUpdate(attendee.getId(), checkIn.getEvent().getId());
+                if (existingOpt.isPresent() && existingOpt.get().isGoodiesProvided()
+                        && !Objects.equals(existingOpt.get().getSourceCheckinId(), checkIn.getId())) {
+                    throw new InvalidRequestException("Goodies have already been provided to this attendee for this event.");
+                }
+                EventGoodiesIssuance issuance = existingOpt.orElseGet(() -> EventGoodiesIssuance.builder()
+                        .attendee(attendee)
+                        .event(checkIn.getEvent())
+                        .createdAt(now)
+                        .build());
+                issuance.setPassId(checkIn.getPass().getId());
+                issuance.setSourceCheckinId(checkIn.getId());
+                issuance.setGoodiesProvided(true);
+                issuance.setProvidedAt(now);
+                issuance.setProvidedById(actor.getUserId().toString());
+                issuance.setProvidedByName(actor.getFullName());
+                issuance.setUpdatedAt(now);
+                eventGoodiesRepository.saveAndFlush(issuance);
+            }
+            checkIn.setGoodiesProvided(true);
+            checkIn.setGoodiesProvidedAt(now);
             checkIn.setGoodiesProvidedById(actor.getUserId().toString());
             checkIn.setGoodiesProvidedByName(actor.getFullName());
         } else {
+            if (attendee != null && attendee.getId() != null) {
+                eventGoodiesRepository.findByAttendeeIdAndEventIdForUpdate(attendee.getId(), checkIn.getEvent().getId())
+                        .ifPresent(eventGoodiesRepository::delete);
+            }
+            checkIn.setGoodiesProvided(false);
             checkIn.setGoodiesProvidedAt(null);
             checkIn.setGoodiesProvidedById(null);
             checkIn.setGoodiesProvidedByName(null);
@@ -625,7 +728,8 @@ public class CheckInService {
 
         auditLogService.log("CHECKIN_GOODIES_UPDATE", "CheckIn", saved.getId().toString(),
                 saved.getEvent().getId().toString(), AuditOutcome.SUCCESS, null,
-                "Updated goodies status to " + (goodiesProvided ? "PROVIDED" : "NOT_PROVIDED") + " for pass " + saved.getPass().getPassNumber());
+                "Updated goodies status to " + (goodiesProvided ? "PROVIDED" : "NOT_PROVIDED")
+                        + " for pass " + saved.getPass().getPassNumber() + " by " + actor.getEmail());
 
         return toCheckInResponse(saved, saved.getPass(), saved.getAttendee(), saved.getEventDay(), actor, null, false);
     }
@@ -636,18 +740,24 @@ public class CheckInService {
         AppUserDetails actor = currentUser();
         validateCheckInAccess(eventId, actor);
 
+        long totalUniqueAttendeesCheckedIn = checkInRepository.countUniqueCheckedInAttendeesByEvent(eventId);
+        long uniqueAttendeesWithGoodies = eventGoodiesRepository.countUniqueAttendeesWithGoodiesByEventId(eventId)
+                + checkInRepository.countUniqueNoAttendeeGoodiesByEvent(eventId);
+        long uniqueAttendeesWithoutGoodies = Math.max(0, totalUniqueAttendeesCheckedIn - uniqueAttendeesWithGoodies);
+
         long totalCheckedIn;
         long goodiesProvided;
+        long goodiesNotProvided;
 
         if (eventDayId != null) {
             totalCheckedIn = checkInRepository.countByEventIdAndEventDayId(eventId, eventDayId);
             goodiesProvided = checkInRepository.countGoodiesProvidedByEventIdAndEventDayId(eventId, eventDayId);
+            goodiesNotProvided = Math.max(0, totalCheckedIn - goodiesProvided);
         } else {
             totalCheckedIn = checkInRepository.countByEventId(eventId);
-            goodiesProvided = checkInRepository.countGoodiesProvidedByEventId(eventId);
+            goodiesProvided = uniqueAttendeesWithGoodies;
+            goodiesNotProvided = uniqueAttendeesWithoutGoodies;
         }
-
-        long goodiesNotProvided = Math.max(0, totalCheckedIn - goodiesProvided);
 
         return CheckInStatsResponse.builder()
                 .eventId(eventId)
@@ -655,7 +765,114 @@ public class CheckInService {
                 .totalCheckedIn(totalCheckedIn)
                 .goodiesProvided(goodiesProvided)
                 .goodiesNotProvided(goodiesNotProvided)
+                .totalUniqueAttendeesCheckedIn(totalUniqueAttendeesCheckedIn)
+                .uniqueAttendeesWithGoodies(uniqueAttendeesWithGoodies)
+                .uniqueAttendeesWithoutGoodies(uniqueAttendeesWithoutGoodies)
                 .build();
+    }
+
+    @PreAuthorize("hasAnyAuthority('CHECKIN_SCAN', 'PASS_VIEW', 'EVENT_VIEW', 'WHATSAPP_CONFIG_VIEW')")
+    @Transactional(readOnly = true)
+    public EventGoodiesReportResponse getEventGoodiesReport(UUID eventId) {
+        AppUserDetails actor = currentUser();
+        validateCheckInAccess(eventId, actor);
+        Event event = eventRepository.findById(eventId)
+                .orElseThrow(() -> new ResourceNotFoundException("Event", String.valueOf(eventId)));
+
+        long totalCheckInsAcrossDays = checkInRepository.countByEventId(eventId);
+        long totalUniqueAttendeesCheckedIn = checkInRepository.countUniqueCheckedInAttendeesByEvent(eventId);
+        long uniqueAttendeesWithGoodies = eventGoodiesRepository.countUniqueAttendeesWithGoodiesByEventId(eventId)
+                + checkInRepository.countUniqueNoAttendeeGoodiesByEvent(eventId);
+        long uniqueAttendeesWithoutGoodies = Math.max(0, totalUniqueAttendeesCheckedIn - uniqueAttendeesWithGoodies);
+
+        List<EventGoodiesIssuance> rawIssuances = eventGoodiesRepository.findAllProvidedWithAttendeeByEventId(eventId);
+        Set<UUID> checkinIds = rawIssuances.stream()
+                .map(EventGoodiesIssuance::getSourceCheckinId)
+                .filter(Objects::nonNull)
+                .collect(Collectors.toSet());
+        Map<UUID, CheckIn> checkInById = checkinIds.isEmpty()
+                ? Collections.emptyMap()
+                : checkInRepository.findAllById(checkinIds).stream()
+                        .collect(Collectors.toMap(CheckIn::getId, c -> c));
+
+        List<EventGoodiesReportResponse.GoodiesIssuanceItem> items = rawIssuances.stream()
+                .map(g -> {
+                    CheckIn sourceCi = g.getSourceCheckinId() != null ? checkInById.get(g.getSourceCheckinId()) : null;
+                    Attendee att = g.getAttendee();
+                    return EventGoodiesReportResponse.GoodiesIssuanceItem.builder()
+                            .issuanceId(g.getId())
+                            .attendeeId(att != null ? att.getId() : null)
+                            .attendeeName(att != null ? att.getFullName() : null)
+                            .attendeeEmail(att != null ? att.getEmail() : null)
+                            .attendeeMobile(att != null ? att.getMobileNumber() : null)
+                            .passId(g.getPassId())
+                            .passNumber(sourceCi != null && sourceCi.getPass() != null ? sourceCi.getPass().getPassNumber() : null)
+                            .eventDayId(sourceCi != null && sourceCi.getEventDay() != null ? sourceCi.getEventDay().getId() : null)
+                            .eventDayLabel(sourceCi != null && sourceCi.getEventDay() != null ? sourceCi.getEventDay().getLabel() : null)
+                            .issuedAt(g.getProvidedAt())
+                            .issuedByName(g.getProvidedByName())
+                            .build();
+                })
+                .collect(Collectors.toList());
+
+        return EventGoodiesReportResponse.builder()
+                .eventId(eventId)
+                .eventName(event.getName())
+                .totalCheckInsAcrossDays(totalCheckInsAcrossDays)
+                .totalUniqueAttendeesCheckedIn(totalUniqueAttendeesCheckedIn)
+                .uniqueAttendeesWithGoodies(uniqueAttendeesWithGoodies)
+                .uniqueAttendeesWithoutGoodies(uniqueAttendeesWithoutGoodies)
+                .issuances(items)
+                .build();
+    }
+
+    private EventGoodiesIssuance resolveExistingGoodiesForEvent(UUID eventId, UUID attendeeId, UUID passId) {
+        if (attendeeId != null) {
+            Optional<EventGoodiesIssuance> existing = eventGoodiesRepository.findByAttendeeIdAndEventId(attendeeId, eventId)
+                    .filter(EventGoodiesIssuance::isGoodiesProvided);
+            if (existing.isPresent()) {
+                return existing.get();
+            }
+        }
+        return resolveFallbackGoodiesFromPassCheckIns(passId);
+    }
+
+    private EventGoodiesIssuance resolveExistingGoodiesForEventWithLock(UUID eventId, UUID attendeeId, UUID passId) {
+        if (attendeeId != null) {
+            Optional<EventGoodiesIssuance> existing = eventGoodiesRepository
+                    .findByAttendeeIdAndEventIdForUpdate(attendeeId, eventId)
+                    .filter(EventGoodiesIssuance::isGoodiesProvided);
+            if (existing.isPresent()) {
+                return existing.get();
+            }
+        }
+        return resolveFallbackGoodiesFromPassCheckIns(passId);
+    }
+
+    private EventGoodiesIssuance resolveFallbackGoodiesFromPassCheckIns(UUID passId) {
+        if (passId == null) {
+            return null;
+        }
+        return checkInRepository.findByPassId(passId).stream()
+                .filter(CheckIn::isGoodiesProvided)
+                .findFirst()
+                .map(ci -> EventGoodiesIssuance.builder()
+                        .passId(passId)
+                        .sourceCheckinId(ci.getId())
+                        .goodiesProvided(true)
+                        .providedAt(ci.getGoodiesProvidedAt())
+                        .providedById(ci.getGoodiesProvidedById())
+                        .providedByName(ci.getGoodiesProvidedByName())
+                        .build())
+                .orElse(null);
+    }
+
+    private boolean isAdminActor(AppUserDetails actor) {
+        return actor != null && (actor.isSuperAdmin()
+                || actor.hasRole("SUPER_ADMIN")
+                || actor.hasRole("ADMIN")
+                || actor.hasRole("EVENT_ADMIN")
+                || actor.hasRole("PASS_ADMIN"));
     }
 
     private CheckInResponse toCheckInResponse(CheckIn saved, EventPass pass, Attendee attendee, EventDay eventDay,

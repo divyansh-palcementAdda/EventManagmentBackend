@@ -119,11 +119,12 @@ public class BotsenseMessageRequest {
     @AllArgsConstructor
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public static class Parameter {
-        private String type; // "text", "image", "document"
+        private String type; // "text", "image", "document", "video"
         @JsonProperty("parameter_name")
         private String parameterName;
         private String text;
         private MediaContent image;
+        private MediaContent video;
         private DocumentContent document;
     }
 

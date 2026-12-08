@@ -4,5 +4,6 @@ public enum WhatsAppNotificationType {
     OTP,
     PASS_ACTIVATION,
     EVENT_REMINDER,
-    DOCUMENT_PASS
+    DOCUMENT_PASS,
+    CERTIFICATE
 }

@@ -224,6 +224,8 @@ public class EmailOutboxProcessor {
             case PASS_REVOCATION -> "Your Event Pass Has Been Revoked";
             case EVENT_UPDATE -> "Event Update Notification";
             case CHECKIN_CONFIRMATION -> "Check-In Confirmation";
+		case CERTIFICATE -> throw new UnsupportedOperationException("Unimplemented case: " + record.getNotificationType());
+		default -> throw new IllegalArgumentException("Unexpected value: " + record.getNotificationType());
         };
     }
 

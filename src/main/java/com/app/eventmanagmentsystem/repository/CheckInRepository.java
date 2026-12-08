@@ -73,4 +73,10 @@ public interface CheckInRepository extends JpaRepository<CheckIn, UUID> {
 
     @Query("SELECT MAX(c.checkedInAt) FROM CheckIn c WHERE c.event.id = :eventId")
     Optional<java.time.Instant> findLatestCheckInAtByEventId(@Param("eventId") UUID eventId);
+
+    @Query("SELECT COUNT(DISTINCT COALESCE(c.attendee.id, c.pass.id)) FROM CheckIn c WHERE c.event.id = :eventId")
+    long countUniqueCheckedInAttendeesByEvent(@Param("eventId") UUID eventId);
+
+    @Query("SELECT COUNT(DISTINCT c.pass.id) FROM CheckIn c WHERE c.event.id = :eventId AND c.attendee IS NULL AND c.goodiesProvided = true")
+    long countUniqueNoAttendeeGoodiesByEvent(@Param("eventId") UUID eventId);
 }

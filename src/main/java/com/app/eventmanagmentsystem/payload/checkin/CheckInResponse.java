@@ -30,10 +30,12 @@ public class CheckInResponse {
     private final Instant checkedInAt;
     private final String checkedInByName;
     private final boolean goodiesProvided;
+    private final boolean goodiesAlreadyProvided;
     private final Instant goodiesProvidedAt;
     private final String goodiesProvidedById;
     private final String goodiesProvidedByName;
     private final String idempotencyKey;
     private final String status; // CHECKED_IN
+    private final String message;
     private final boolean replayed;
 }

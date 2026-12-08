@@ -13,4 +13,7 @@ public class CheckInStatsResponse {
     private final long totalCheckedIn;
     private final long goodiesProvided;
     private final long goodiesNotProvided;
+    private final long totalUniqueAttendeesCheckedIn;
+    private final long uniqueAttendeesWithGoodies;
+    private final long uniqueAttendeesWithoutGoodies;
 }

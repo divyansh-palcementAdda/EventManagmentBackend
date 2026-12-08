@@ -256,22 +256,23 @@ public class WhatsAppOutboxProcessor {
         item.setLastDispatchAt(Instant.now());
         item.setAttemptCount(item.getAttemptCount() + 1);
 
+        DispatchDiagnostics diagnostics = new DispatchDiagnostics(item.getTemplateName());
         try {
             Map<String, Object> payloadMap = Collections.emptyMap();
             if (item.getPayload() != null && !item.getPayload().isBlank()) {
                 payloadMap = objectMapper.readValue(item.getPayload(), new TypeReference<>() {});
             }
 
-            BotsenseMessageResponse response = dispatchMessage(item, payloadMap, settings);
+            BotsenseMessageResponse response = dispatchMessage(item, payloadMap, settings, diagnostics);
 
             if (response != null && response.getError() == null) {
                 // Case A: Confirmed Successful HTTP response
                 handleSuccess(item, response);
             } else {
-                handleFailureResponse(item, response, null);
+                handleFailureResponse(item, response, null, diagnostics);
             }
         } catch (Exception e) {
-            handleFailureResponse(item, null, e);
+            handleFailureResponse(item, null, e, diagnostics);
         }
     }
 
@@ -298,11 +299,12 @@ public class WhatsAppOutboxProcessor {
                 .build();
         messageLogRepository.save(logEntry);
 
-        log.info("Successfully delivered WhatsApp {} message to {}",
-                item.getNotificationType(), item.getRecipientMobile());
+        log.info("Successfully delivered WhatsApp {} message (outboxId={}) to {}",
+                item.getNotificationType(), item.getId(), BotsenseApiClient.maskPhone(item.getRecipientMobile()));
     }
 
-    private void handleFailureResponse(WhatsAppOutbox item, BotsenseMessageResponse response, Exception ex) {
+    private void handleFailureResponse(WhatsAppOutbox item, BotsenseMessageResponse response,
+                                       Exception ex, DispatchDiagnostics diag) {
         Instant now = Instant.now();
         item.setProcessingLeaseUntil(null);
         item.setUpdatedAt(now);
@@ -310,14 +312,17 @@ public class WhatsAppOutboxProcessor {
         String errorType = "";
         String errorCode = "";
         String errorMsg = "";
+        String providerRequestId = null;
         Integer httpStatus = null;
 
         if (response != null && response.getError() != null) {
             BotsenseMessageResponse.ErrorDetails err = response.getError();
             errorType = err.getType() != null ? err.getType().toUpperCase() : "";
             errorCode = err.getCode() != null ? err.getCode().toUpperCase() : "";
-            errorMsg = err.getMessage() != null ? err.getMessage() : "Provider rejected request";
+            String detailed = err.resolveDetailedMessage();
+            errorMsg = (detailed != null && !detailed.isBlank()) ? detailed : "Provider rejected request";
             httpStatus = err.getHttpStatus();
+            providerRequestId = err.getFbtraceId();
         } else if (ex != null) {
             errorMsg = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
         }
@@ -352,8 +357,9 @@ public class WhatsAppOutboxProcessor {
                     .build();
             messageLogRepository.save(logEntry);
 
-            log.warn("WhatsApp outbox item {} to {} resulted in READ TIMEOUT. Marked UNKNOWN to prevent duplicate delivery.",
-                    item.getId(), item.getRecipientMobile());
+            log.warn("WhatsApp outbox item {} to {} resulted in READ TIMEOUT (template={}, lang={}). Marked UNKNOWN to prevent duplicate delivery.",
+                    item.getId(), BotsenseApiClient.maskPhone(item.getRecipientMobile()),
+                    diag.templateName, diag.language);
             return;
         }
 
@@ -371,26 +377,27 @@ public class WhatsAppOutboxProcessor {
             if (item.getAttemptCount() >= item.getMaxAttempts()) {
                 item.setStatus(WhatsAppOutboxStatus.FAILED_PERMANENTLY);
                 item.setNextRetryAt(null);
-                log.warn("WhatsApp message {} permanently FAILED after reaching max attempts ({}) on connect failure",
-                        item.getId(), item.getAttemptCount());
+                log.warn("WhatsApp message {} permanently FAILED after max attempts ({}) [classification=CONNECT_FAILURE, template={}, error={}]",
+                        item.getId(), item.getAttemptCount(), diag.templateName, errorMsg);
             } else {
                 item.setStatus(WhatsAppOutboxStatus.RETRY_WAIT);
                 item.setNextRetryAt(calculateBackoff(item.getAttemptCount()));
-                log.info("WhatsApp message {} scheduled for retry (attempt {}/{}) due to connect failure",
-                        item.getId(), item.getAttemptCount(), item.getMaxAttempts());
+                log.info("WhatsApp message {} scheduled for retry (attempt {}/{}) [classification=CONNECT_FAILURE, template={}]",
+                        item.getId(), item.getAttemptCount(), item.getMaxAttempts(), diag.templateName);
             }
             outboxRepository.save(item);
             return;
         }
 
         // =========================================================================
-        // Case D: HTTP 4xx Permanent Validation Errors (Except 429)
-        // Invalid template, parameter mismatch, invalid number -> Non-retryable.
+        // Case D: HTTP 4xx Permanent Validation / Auth Errors (Except 429)
+        // Invalid template, parameter mismatch, auth error -> Non-retryable.
         // =========================================================================
         boolean isPermanent = isPermanentFailure(response, ex);
         if (isPermanent) {
+            String classification = classifyPermanentFailure(httpStatus, errorCode, errorMsg);
             item.setStatus(WhatsAppOutboxStatus.FAILED_PERMANENTLY);
-            item.setLastErrorCategory("VALIDATION_ERROR");
+            item.setLastErrorCategory(classification);
             item.setLastError(errorMsg);
             item.setNextRetryAt(null);
             outboxRepository.save(item);
@@ -410,31 +417,52 @@ public class WhatsAppOutboxProcessor {
                     .build();
             messageLogRepository.save(logEntry);
 
-            log.warn("WhatsApp message {} permanently FAILED (non-retryable 4xx validation error): {}",
-                    item.getId(), errorMsg);
+            log.warn("WhatsApp message {} permanently FAILED: outboxId={}, template={}, language={}, headerType={}, bodyParams={}, buttonParams={}, errorCode={}, providerRequestId={}, classification={}, error={}",
+                    item.getId(), item.getId(), diag.templateName, diag.language, diag.headerType,
+                    diag.bodyParamCount, diag.buttonParamCount, errorCode, providerRequestId, classification, errorMsg);
             return;
         }
 
         // =========================================================================
-        // Case E: HTTP 429 (Rate Limit) or Transient 5xx Server Errors
+        // Case E: Local Pass Image Generation Failure, HTTP 429, or Transient 5xx Errors
         // Bounded retries with exponential backoff and jitter.
         // =========================================================================
-        String category = (httpStatus != null && httpStatus == 429) ? "RATE_LIMIT" : "SERVER_ERROR";
+        String category;
+        if (diag.imageGenerationFailed) {
+            category = "IMAGE_GENERATION_ERROR";
+        } else if (httpStatus != null && httpStatus == 429) {
+            category = "RATE_LIMIT";
+        } else {
+            category = "SERVER_ERROR";
+        }
         item.setLastErrorCategory(category);
         item.setLastError(errorMsg);
 
         if (item.getAttemptCount() >= item.getMaxAttempts()) {
             item.setStatus(WhatsAppOutboxStatus.FAILED_PERMANENTLY);
             item.setNextRetryAt(null);
-            log.warn("WhatsApp message {} permanently FAILED after reaching max attempts ({}) on {}",
-                    item.getId(), item.getAttemptCount(), category);
+            log.warn("WhatsApp message {} permanently FAILED after max attempts ({}) [classification={}, template={}, language={}, headerType={}, bodyParams={}, errorCode={}, providerRequestId={}, error={}]",
+                    item.getId(), item.getAttemptCount(), category, diag.templateName, diag.language,
+                    diag.headerType, diag.bodyParamCount, errorCode, providerRequestId, errorMsg);
         } else {
             item.setStatus(WhatsAppOutboxStatus.RETRY_WAIT);
             item.setNextRetryAt(calculateBackoff(item.getAttemptCount()));
-            log.info("WhatsApp message {} scheduled for retry in {} (attempt {}/{}) due to {}",
-                    item.getId(), item.getNextRetryAt(), item.getAttemptCount(), item.getMaxAttempts(), category);
+            log.info("WhatsApp message {} scheduled for retry at {} (attempt {}/{}) [classification={}, template={}]",
+                    item.getId(), item.getNextRetryAt(), item.getAttemptCount(), item.getMaxAttempts(), category, diag.templateName);
         }
         outboxRepository.save(item);
+    }
+
+    private String classifyPermanentFailure(Integer httpStatus, String errorCode, String errorMsg) {
+        if (httpStatus != null && (httpStatus == 401 || httpStatus == 403)) {
+            return "AUTH_ERROR";
+        }
+        String lower = errorMsg != null ? errorMsg.toLowerCase() : "";
+        if (lower.contains("131053") || lower.contains("132015")
+                || lower.contains("media upload") || lower.contains("download media")) {
+            return "IMAGE_RETRIEVAL_ERROR";
+        }
+        return "VALIDATION_ERROR";
     }
 
     private Instant calculateBackoff(int attemptCount) {
@@ -454,14 +482,27 @@ public class WhatsAppOutboxProcessor {
     }
 
     private BotsenseMessageResponse dispatchMessage(WhatsAppOutbox item, Map<String, Object> payload,
-                                                    WhatsAppNotificationSettings settings) {
+                                                    WhatsAppNotificationSettings settings, DispatchDiagnostics diag) {
         String to = item.getRecipientMobile();
 
         if (item.getNotificationType() == WhatsAppNotificationType.PASS_ACTIVATION) {
             String template = (item.getTemplateName() != null && !item.getTemplateName().isBlank())
-                    ? item.getTemplateName()
-                    : settings.getPassActivationTemplateName();
-            String lang = settings.getPassActivationTemplateLanguage();
+                    ? item.getTemplateName().trim()
+                    : settingsService.resolvePassActivationTemplateName(settings);
+            String payloadLang = payload.get("templateLanguage") instanceof String
+                    ? ((String) payload.get("templateLanguage")).trim()
+                    : null;
+            String lang = (payloadLang != null && !payloadLang.isBlank())
+                    ? payloadLang
+                    : settingsService.resolvePassActivationTemplateLanguage(settings);
+            String configSource = payload.get("configSource") instanceof String
+                    ? (String) payload.get("configSource")
+                    : settingsService.resolvePassActivationConfigSource();
+            String configVersion = payload.get("configVersion") instanceof String
+                    ? (String) payload.get("configVersion")
+                    : (botsenseProperties.getTemplateConfigVersion() != null ? botsenseProperties.getTemplateConfigVersion() : "v2");
+            diag.templateName = template;
+            diag.language = lang;
 
             UUID passUuid = parseUuidSafely(item.getReferenceId());
             if (passUuid == null) {
@@ -469,8 +510,15 @@ public class WhatsAppOutboxProcessor {
             }
 
             // Ensure the attendee-specific WhatsApp pass image is generated and saved on disk (forced refresh with activated attendee details)
-            byte[] generatedImageBytes = passImageService.getOrGenerateWhatsAppPassImage(passUuid, true);
+            byte[] generatedImageBytes;
+            try {
+                generatedImageBytes = passImageService.getOrGenerateWhatsAppPassImage(passUuid, true);
+            } catch (RuntimeException imgEx) {
+                diag.imageGenerationFailed = true;
+                throw imgEx;
+            }
             if (generatedImageBytes == null || generatedImageBytes.length == 0) {
+                diag.imageGenerationFailed = true;
                 log.error("WhatsApp pass image generation produced empty/null payload for pass ID [{}], outbox item [{}] - aborting dispatch",
                         passUuid, item.getId());
                 throw new IllegalStateException("WhatsApp pass image generation failed for pass ID: " + passUuid);
@@ -486,7 +534,7 @@ public class WhatsAppOutboxProcessor {
                 if (baseUrl == null || baseUrl.isBlank()) {
                     baseUrl = "https://event.areyoureporting.com";
                 }
-                baseUrl = baseUrl.replaceAll("/+$", "");
+                baseUrl = WhatsAppNotificationService.sanitizePublicBaseUrl(baseUrl);
                 publicLink = baseUrl + "/api/v1/passes/" + passUuid + "/whatsapp-pass-image";
             }
 
@@ -496,12 +544,13 @@ public class WhatsAppOutboxProcessor {
                 mediaContent = BotsenseMessageRequest.MediaContent.builder()
                         .id(((Number) rawNumericId).longValue())
                         .build();
-                log.info("Using numeric media ID {} for pass activation image", rawNumericId);
+                log.info("Using numeric media ID for pass activation image (outboxId={})", item.getId());
             } else {
                 mediaContent = BotsenseMessageRequest.MediaContent.builder()
                         .link(publicLink)
                         .build();
-                log.info("Using stable HTTPS link for pass activation image: {}", publicLink);
+                log.info("Using HTTPS link for pass activation image (outboxId={}): {}",
+                        item.getId(), BotsenseApiClient.sanitizeUrlForLog(publicLink));
             }
 
             // Determine pass eligibility date for variable {{1}}
@@ -528,43 +577,134 @@ public class WhatsAppOutboxProcessor {
                 eligibilityDate = com.app.eventmanagmentsystem.util.PassDateFormatter.DEFAULT_RCF_DATE;
             }
 
-            // Construct header component with image parameter
-            BotsenseMessageRequest.Component headerComponent = BotsenseMessageRequest.Component.builder()
-                    .type("header")
-                    .parameters(List.of(
-                            BotsenseMessageRequest.Parameter.builder()
-                                     .type("image")
-                                    .image(mediaContent)
-                                    .build()
-                    ))
-                    .build();
+            // Inspect live Botsense template schema (if available) so headerless / named templates also succeed
+            com.app.eventmanagmentsystem.payload.whatsapp.BotsenseTemplateItem liveTpl = null;
+            try {
+                List<com.app.eventmanagmentsystem.payload.whatsapp.BotsenseTemplateItem> list = botsenseApiClient.listTemplates();
+                if (list != null) {
+                    for (com.app.eventmanagmentsystem.payload.whatsapp.BotsenseTemplateItem t : list) {
+                        if (t.getName() != null && t.getName().equalsIgnoreCase(template)) {
+                            liveTpl = t;
+                            if (t.getLanguage() != null && t.getLanguage().equalsIgnoreCase(lang)) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            } catch (Exception ignored) {}
+
+            if (liveTpl != null && liveTpl.getStatus() != null && !liveTpl.getStatus().isBlank()
+                    && !"APPROVED".equalsIgnoreCase(liveTpl.getStatus())) {
+                return BotsenseMessageResponse.builder()
+                        .object("error")
+                        .error(BotsenseMessageResponse.ErrorDetails.builder()
+                                .httpStatus(422)
+                                .type("VALIDATION_ERROR")
+                                .code("TEMPLATE_NOT_APPROVED")
+                                .message("Template '" + template + "' is not APPROVED in Botsense (status=" + liveTpl.getStatus() + ")")
+                                .build())
+                        .build();
+            }
+
+            String configuredHeaderOverride = botsenseProperties.getPassActivationHeaderType() != null
+                    ? botsenseProperties.getPassActivationHeaderType().trim().toUpperCase()
+                    : "AUTO";
+            String liveHeaderType = WhatsAppNotificationService.resolveTemplateHeaderType(liveTpl);
+            if (!"AUTO".equals(configuredHeaderOverride) && !configuredHeaderOverride.isBlank()) {
+                liveHeaderType = configuredHeaderOverride;
+            }
+            boolean includeImageHeader = "IMAGE".equals(liveHeaderType)
+                    || "MEDIA".equals(liveHeaderType)
+                    || "UNKNOWN".equals(liveHeaderType);
+            diag.headerType = includeImageHeader ? "IMAGE" : liveHeaderType;
 
             List<BotsenseMessageRequest.Component> components = new ArrayList<>();
-            components.add(headerComponent);
-
-            // Legacy template 'rcf_activation_pass' had zero body parameters.
-            // Meta-approved template 'rcf_activation_01' (and all modern templates) requires 1 text body parameter for {{1}} (date).
-            boolean isLegacyZeroParamTemplate = "rcf_activation_pass".equalsIgnoreCase(template);
-            if (!isLegacyZeroParamTemplate) {
+            if (includeImageHeader) {
                 components.add(BotsenseMessageRequest.Component.builder()
-                        .type("body")
+                        .type("header")
                         .parameters(List.of(
                                 BotsenseMessageRequest.Parameter.builder()
-                                        .type("text")
-                                        .text(eligibilityDate)
+                                        .type("image")
+                                        .image(mediaContent)
                                         .build()
                         ))
                         .build());
             }
 
-            log.info("Dispatching WhatsApp template [{}] to {}: headerParams=1 (image.link={}), bodyParams={}{}",
-                    template, to, mediaContent.getLink() != null ? mediaContent.getLink() : mediaContent.getId(),
-                    isLegacyZeroParamTemplate ? 0 : 1,
-                    isLegacyZeroParamTemplate ? "" : " (date=" + eligibilityDate + ")");
+            String liveBodyText = liveTpl != null ? WhatsAppNotificationService.resolveTemplateBodyText(liveTpl) : "";
+            if (liveTpl != null && !liveBodyText.isBlank()) {
+                List<String> bodyPlaceholders = WhatsAppNotificationService.extractPlaceholders(liveBodyText);
+                boolean isNamed = WhatsAppNotificationService.isNamedTemplate(liveTpl, bodyPlaceholders);
+                if (!bodyPlaceholders.isEmpty()) {
+                    List<BotsenseMessageRequest.Parameter> bodyParams = new ArrayList<>();
+                    for (String key : bodyPlaceholders) {
+                        String val = resolveOutboxPlaceholderValue(key, payload, eligibilityDate, item.getRecipientName());
+                        BotsenseMessageRequest.Parameter.ParameterBuilder pb = BotsenseMessageRequest.Parameter.builder()
+                                .type("text")
+                                .text(WhatsAppNotificationService.sanitizeMetaTextParam(val));
+                        if (isNamed) {
+                            pb.parameterName(key);
+                        }
+                        bodyParams.add(pb.build());
+                    }
+                    diag.bodyParamCount = bodyParams.size();
+                    components.add(BotsenseMessageRequest.Component.builder()
+                            .type("body")
+                            .parameters(bodyParams)
+                            .build());
+                }
+            } else {
+                // Legacy template 'rcf_activation_pass' had zero body parameters.
+                // Meta-approved template 'rcf_activation_01' (and all modern templates) requires 1 text body parameter for {{1}} (date).
+                boolean isLegacyZeroParamTemplate = "rcf_activation_pass".equalsIgnoreCase(template);
+                if (!isLegacyZeroParamTemplate) {
+                    diag.bodyParamCount = 1;
+                    components.add(BotsenseMessageRequest.Component.builder()
+                            .type("body")
+                            .parameters(List.of(
+                                    BotsenseMessageRequest.Parameter.builder()
+                                            .type("text")
+                                            .text(WhatsAppNotificationService.sanitizeMetaTextParam(eligibilityDate))
+                                            .build()
+                            ))
+                            .build());
+                }
+            }
+
+            List<Integer> dynamicButtonIndices = WhatsAppNotificationService.resolveDynamicUrlButtonIndices(liveTpl);
+            if (!dynamicButtonIndices.isEmpty()) {
+                Object passNumObj = payload.get("passNumber");
+                String btnVal = (passNumObj != null && !passNumObj.toString().isBlank())
+                        ? passNumObj.toString()
+                        : passUuid.toString();
+                for (Integer btnIdx : dynamicButtonIndices) {
+                    components.add(BotsenseMessageRequest.Component.builder()
+                            .type("button")
+                            .subType("url")
+                            .index(btnIdx)
+                            .parameters(List.of(
+                                    BotsenseMessageRequest.Parameter.builder()
+                                            .type("text")
+                                            .text(WhatsAppNotificationService.sanitizeMetaTextParam(btnVal))
+                                            .build()
+                            ))
+                            .build());
+                }
+                diag.buttonParamCount = dynamicButtonIndices.size();
+            }
+
+            log.info("WHATSAPP_TEMPLATE_DISPATCH outboxId={} templateName={} language={} headerType={} bodyParams={} buttonParams={} imagePresent={} enqueueTemplateName={} configSource={} configVersion={} recipient={}",
+                    item.getId(), template, lang, diag.headerType, diag.bodyParamCount, diag.buttonParamCount,
+                    includeImageHeader, item.getTemplateName(), configSource, configVersion,
+                    BotsenseApiClient.maskPhone(to));
             return botsenseApiClient.sendTemplateMessage(to, template, lang, components);
         } else if (item.getNotificationType() == WhatsAppNotificationType.EVENT_REMINDER) {
             String template = settings.getEventReminderTemplateName();
             String lang = settings.getEventReminderTemplateLanguage();
+            diag.templateName = template;
+            diag.language = lang;
+            diag.headerType = "NONE";
+            diag.bodyParamCount = 3;
 
             String daysRemaining = (String) payload.getOrDefault("daysRemaining", "1");
             String startsAt = (String) payload.getOrDefault("startsAt", "Soon");
@@ -583,7 +723,40 @@ public class WhatsAppOutboxProcessor {
             return botsenseApiClient.sendTemplateMessage(to, template, lang, components);
         }
 
+        diag.headerType = "TEXT";
         return botsenseApiClient.sendTextMessage(to, "Notification from EventPass");
+    }
+
+    private static class DispatchDiagnostics {
+        String templateName;
+        String language = "en";
+        String headerType = "NONE";
+        int bodyParamCount = 0;
+        int buttonParamCount = 0;
+        boolean imageGenerationFailed = false;
+
+        DispatchDiagnostics(String templateName) {
+            this.templateName = templateName;
+        }
+    }
+
+    private String resolveOutboxPlaceholderValue(String key, Map<String, Object> payload,
+                                                 String eligibilityDate, String recipientName) {
+        String lower = key != null ? key.toLowerCase() : "";
+        Object val = null;
+        if (lower.contains("name") || lower.contains("attendee") || lower.equals("user")) {
+            val = payload.get("attendeeName");
+            if (val == null || val.toString().isBlank()) val = recipientName;
+        } else if (lower.contains("pass") || lower.contains("code") || lower.contains("ticket")) {
+            val = payload.get("passNumber");
+        } else if (lower.contains("event")) {
+            val = payload.get("eventName");
+        } else if (lower.contains("venue") || lower.contains("location")) {
+            val = payload.get("venue");
+        } else if (lower.contains("category")) {
+            val = payload.get("category");
+        }
+        return (val != null && !val.toString().isBlank()) ? val.toString() : eligibilityDate;
     }
 
     public static boolean isPermanentFailure(BotsenseMessageResponse response, Exception ex) {
@@ -663,23 +836,47 @@ public class WhatsAppOutboxProcessor {
             throw new IllegalStateException("Only UNKNOWN, MANUAL_REVIEW, or FAILED records can be manually resent. Current status: " + item.getStatus());
         }
 
-        log.info("Operator '{}' manually triggered resend for WhatsApp outbox record {} (recipient: {})",
-                operatorUsername, item.getId(), item.getRecipientMobile());
+        if (item.getStatus() == WhatsAppOutboxStatus.FAILED || item.getStatus() == WhatsAppOutboxStatus.FAILED_PERMANENTLY) {
+            if (hasAlreadyBeenSent(item)) {
+                log.info("Manual resend aborted for outbox {} — message already marked SENT", item.getId());
+                item.setStatus(WhatsAppOutboxStatus.SENT);
+                item.setLastError("Already delivered; duplicate resend prevented.");
+                item.setUpdatedAt(Instant.now());
+                outboxRepository.save(item);
+                return;
+            }
+            WhatsAppNotificationSettings settings = settingsService.getOrCreateSettings();
+            String oldTemplate = item.getTemplateName();
+            if (item.getNotificationType() == WhatsAppNotificationType.PASS_ACTIVATION) {
+                item.setTemplateName(settingsService.resolvePassActivationTemplateName(settings));
+            } else if (item.getNotificationType() == WhatsAppNotificationType.EVENT_REMINDER) {
+                item.setTemplateName(settings.getEventReminderTemplateName());
+            }
+            item.setLastError("Manual resend by " + operatorUsername + ": template=" + oldTemplate + " -> " + item.getTemplateName());
+        } else {
+            item.setLastError("Manual resend authorized by operator: " + operatorUsername);
+        }
+
+        log.info("Operator '{}' manually triggered resend for WhatsApp outbox record {} (recipient: {}, template: {})",
+                operatorUsername, item.getId(), BotsenseApiClient.maskPhone(item.getRecipientMobile()), item.getTemplateName());
 
         item.setStatus(WhatsAppOutboxStatus.PENDING);
         item.setNextRetryAt(Instant.now());
         item.setProcessingLeaseUntil(null);
-        item.setLastError("Manual resend authorized by operator: " + operatorUsername);
         item.setUpdatedAt(Instant.now());
         outboxRepository.save(item);
     }
 
     /**
-     * Safely re-queues failed outbox messages for delivery after payload/template correction,
-     * verifying that no message has already been accepted/delivered to prevent duplicate dispatches.
+     * Safely re-queues failed outbox messages for delivery using the current active template
+     * configuration after payload/template correction, verifying that no message has already been accepted.
      */
     @Transactional
     public int retryFailedMessages() {
+        WhatsAppNotificationSettings settings = settingsService.getOrCreateSettings();
+        String activePassTpl = settingsService.resolvePassActivationTemplateName(settings);
+        String activeReminderTpl = settings.getEventReminderTemplateName();
+
         List<WhatsAppOutbox> failedItems = outboxRepository.findByStatus(WhatsAppOutboxStatus.FAILED_PERMANENTLY);
         failedItems.addAll(outboxRepository.findByStatus(WhatsAppOutboxStatus.FAILED));
         int requeuedCount = 0;
@@ -695,17 +892,23 @@ public class WhatsAppOutboxProcessor {
                 continue;
             }
 
+            String oldTpl = item.getTemplateName();
+            if (item.getNotificationType() == WhatsAppNotificationType.PASS_ACTIVATION) {
+                item.setTemplateName(activePassTpl);
+            } else if (item.getNotificationType() == WhatsAppNotificationType.EVENT_REMINDER) {
+                item.setTemplateName(activeReminderTpl);
+            }
             item.setStatus(WhatsAppOutboxStatus.PENDING);
             item.setAttemptCount(0);
             item.setNextRetryAt(now);
             item.setProcessingLeaseUntil(null);
-            item.setLastError("Re-queued for redelivery after template payload correction");
+            item.setLastError("Re-queued for controlled reprocessing: template=" + oldTpl + " -> " + item.getTemplateName());
             item.setUpdatedAt(now);
             outboxRepository.save(item);
             requeuedCount++;
         }
 
-        log.info("Re-queued {} previously failed WhatsApp messages for delivery", requeuedCount);
+        log.info("Re-queued {} previously failed WhatsApp messages for delivery (passTemplate={})", requeuedCount, activePassTpl);
         return requeuedCount;
     }
 

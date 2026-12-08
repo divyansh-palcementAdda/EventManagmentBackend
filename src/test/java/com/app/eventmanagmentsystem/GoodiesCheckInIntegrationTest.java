@@ -3,6 +3,7 @@ package com.app.eventmanagmentsystem;
 import com.app.eventmanagmentsystem.exceptions.EventAccessDeniedException;
 import com.app.eventmanagmentsystem.exceptions.PassAlreadyCheckedInException;
 import com.app.eventmanagmentsystem.exceptions.PassNotActivatedException;
+import org.springframework.security.access.AccessDeniedException;
 import com.app.eventmanagmentsystem.model.*;
 import com.app.eventmanagmentsystem.model.enums.*;
 import com.app.eventmanagmentsystem.payload.attendee.AttendeeResponse;
@@ -469,7 +470,7 @@ public class GoodiesCheckInIntegrationTest {
     }
 
     @Test
-    @DisplayName("12. Authorized staff can update goodies status for an existing check-in")
+    @DisplayName("12. Gatekeeper can grant goodies once, cannot reset to false; Admin can reset")
     void testAuthorizedUpdateGoodiesStatus() {
         authenticateAs(gatekeeperUser);
         PassResponse pass = createAndActivatePass(eventA, "Correction Tester", "correct@rcf.test", "9876500030");
@@ -482,13 +483,33 @@ public class GoodiesCheckInIntegrationTest {
         CheckInResponse initial = checkInService.performCheckIn(req);
         assertThat(initial.isGoodiesProvided()).isFalse();
 
-        // Later updated to true
+        // Later updated to true by gatekeeper
         CheckInResponse updated = checkInService.updateGoodiesStatus(initial.getCheckInId(), true);
         assertThat(updated.isGoodiesProvided()).isTrue();
         assertThat(updated.getGoodiesProvidedAt()).isNotNull();
         assertThat(updated.getGoodiesProvidedByName()).isEqualTo("Gatekeeper Staff");
 
-        // And can be reverted if needed
+        // Gatekeeper CANNOT reset goodies back to false
+        assertThatThrownBy(() -> checkInService.updateGoodiesStatus(initial.getCheckInId(), false))
+                .isInstanceOf(AccessDeniedException.class);
+
+        // Super Admin CAN revert if needed
+        Role superAdminRole = roleRepository.findByName("SUPER_ADMIN")
+                .orElseGet(() -> {
+                    Role r = new Role("SUPER_ADMIN", "Super Admin", true);
+                    r.setPermissions(gatekeeperUser.getRoles().iterator().next().getPermissions());
+                    return roleRepository.saveAndFlush(r);
+                });
+        User adminUser = userRepository.findByEmail("goodies_admin@eventpass.test").orElseGet(() -> {
+            User u = new User();
+            u.setEmail("goodies_admin@eventpass.test");
+            u.setPasswordHash("hashed_pw");
+            u.setFullName("Super Admin");
+            u.setRoles(Set.of(superAdminRole));
+            return userRepository.saveAndFlush(u);
+        });
+        authenticateAs(adminUser);
+
         CheckInResponse reverted = checkInService.updateGoodiesStatus(initial.getCheckInId(), false);
         assertThat(reverted.isGoodiesProvided()).isFalse();
         assertThat(reverted.getGoodiesProvidedAt()).isNull();

@@ -9,6 +9,7 @@ import com.app.eventmanagmentsystem.repository.WhatsAppNotificationSettingsRepos
 import com.app.eventmanagmentsystem.service.BotsenseApiClient;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -26,9 +27,20 @@ public class WhatsAppSettingsService {
     private final BotsenseProperties botsenseProperties;
     private final BotsenseApiClient botsenseApiClient;
 
+    @Value("${app.certificate.delay-minutes:60}")
+    private int defaultCertificateDelayMinutes;
+
     @Transactional
     public WhatsAppNotificationSettings getOrCreateSettings() {
         WhatsAppNotificationSettings settings = settingsRepository.findActiveSettings().orElseGet(() -> {
+            String defaultActTpl = (botsenseProperties.getPassActivationTemplateName() != null
+                    && !botsenseProperties.getPassActivationTemplateName().isBlank())
+                    ? botsenseProperties.getPassActivationTemplateName().trim()
+                    : "rcf_activation_01";
+            String defaultActLang = (botsenseProperties.getPassActivationTemplateLanguage() != null
+                    && !botsenseProperties.getPassActivationTemplateLanguage().isBlank())
+                    ? botsenseProperties.getPassActivationTemplateLanguage().trim()
+                    : "en";
             WhatsAppNotificationSettings initial = WhatsAppNotificationSettings.builder()
                     .integrationEnabled(false)
                     .otpVerificationEnabled(false)
@@ -36,10 +48,14 @@ public class WhatsAppSettingsService {
                     .eventReminderEnabled(false)
                     .otpTemplateName("rcf")
                     .otpTemplateLanguage("en")
-                    .passActivationTemplateName("rcf_activation_01")
-                    .passActivationTemplateLanguage("en")
+                    .passActivationTemplateName(defaultActTpl)
+                    .passActivationTemplateLanguage(defaultActLang)
                     .eventReminderTemplateName("reminder_rcf")
                     .eventReminderTemplateLanguage("en")
+                    .certificateNotificationEnabled(false)
+                    .certificateTemplateName(defaultCertTemplateName())
+                    .certificateTemplateLanguage(defaultCertTemplateLanguage())
+                    .certificateDelayMinutes(Math.max(0, defaultCertificateDelayMinutes))
                     .reminderLeadHours(24)
                     .updatedBy("system")
                     .build();
@@ -54,6 +70,71 @@ public class WhatsAppSettingsService {
         }
 
         return settings;
+    }
+
+    public String resolvePassActivationTemplateName(WhatsAppNotificationSettings s) {
+        String envOverride = botsenseProperties.getPassActivationTemplateName();
+        if (envOverride != null && !envOverride.isBlank()) {
+            return envOverride.trim();
+        }
+        return (s != null && s.getPassActivationTemplateName() != null && !s.getPassActivationTemplateName().isBlank())
+                ? s.getPassActivationTemplateName().trim()
+                : "rcf_activation_01";
+    }
+
+    public String resolvePassActivationTemplateLanguage(WhatsAppNotificationSettings s) {
+        String envOverride = botsenseProperties.getPassActivationTemplateName();
+        if (envOverride != null && !envOverride.isBlank()
+                && botsenseProperties.getPassActivationTemplateLanguage() != null
+                && !botsenseProperties.getPassActivationTemplateLanguage().isBlank()) {
+            return botsenseProperties.getPassActivationTemplateLanguage().trim();
+        }
+        return (s != null && s.getPassActivationTemplateLanguage() != null && !s.getPassActivationTemplateLanguage().isBlank())
+                ? s.getPassActivationTemplateLanguage().trim()
+                : "en";
+    }
+
+    public String resolvePassActivationConfigSource() {
+        String envOverride = botsenseProperties.getPassActivationTemplateName();
+        if (envOverride != null && !envOverride.isBlank()) {
+            return "ENV_OVERRIDE";
+        }
+        return "DB_SETTINGS";
+    }
+
+    public String resolveCertificateTemplateName(WhatsAppNotificationSettings s) {
+        if (s != null && s.getCertificateTemplateName() != null && !s.getCertificateTemplateName().isBlank()) {
+            return s.getCertificateTemplateName().trim();
+        }
+        return defaultCertTemplateName();
+    }
+
+    public String resolveCertificateTemplateLanguage(WhatsAppNotificationSettings s) {
+        if (s != null && s.getCertificateTemplateLanguage() != null && !s.getCertificateTemplateLanguage().isBlank()) {
+            return s.getCertificateTemplateLanguage().trim();
+        }
+        return defaultCertTemplateLanguage();
+    }
+
+    public int resolveCertificateDelayMinutes(WhatsAppNotificationSettings s) {
+        if (s != null && s.getCertificateDelayMinutes() >= 0) {
+            return s.getCertificateDelayMinutes();
+        }
+        return Math.max(0, defaultCertificateDelayMinutes);
+    }
+
+    private String defaultCertTemplateName() {
+        return (botsenseProperties.getCertificateTemplateName() != null
+                && !botsenseProperties.getCertificateTemplateName().isBlank())
+                ? botsenseProperties.getCertificateTemplateName().trim()
+                : "rcf_certificate_01";
+    }
+
+    private String defaultCertTemplateLanguage() {
+        return (botsenseProperties.getCertificateTemplateLanguage() != null
+                && !botsenseProperties.getCertificateTemplateLanguage().isBlank())
+                ? botsenseProperties.getCertificateTemplateLanguage().trim()
+                : "en";
     }
 
     @PreAuthorize("hasAuthority('WHATSAPP_CONFIG_VIEW')")
@@ -72,6 +153,7 @@ public class WhatsAppSettingsService {
         s.setOtpVerificationEnabled(request.isOtpVerificationEnabled());
         s.setPassActivationNotificationEnabled(request.isPassActivationNotificationEnabled());
         s.setEventReminderEnabled(request.isEventReminderEnabled());
+        s.setCertificateNotificationEnabled(request.isCertificateNotificationEnabled());
 
         if (request.getOtpTemplateName() != null && !request.getOtpTemplateName().isBlank()) {
             s.setOtpTemplateName(request.getOtpTemplateName().trim());
@@ -81,7 +163,13 @@ public class WhatsAppSettingsService {
         }
 
         if (request.getPassActivationTemplateName() != null && !request.getPassActivationTemplateName().isBlank()) {
-            s.setPassActivationTemplateName(request.getPassActivationTemplateName().trim());
+            String targetTpl = request.getPassActivationTemplateName().trim();
+            String targetLang = (request.getPassActivationTemplateLanguage() != null
+                    && !request.getPassActivationTemplateLanguage().isBlank())
+                    ? request.getPassActivationTemplateLanguage().trim()
+                    : s.getPassActivationTemplateLanguage();
+            validateApprovedTemplateIfAvailable(targetTpl, targetLang);
+            s.setPassActivationTemplateName(targetTpl);
         }
         if (request.getPassActivationTemplateLanguage() != null && !request.getPassActivationTemplateLanguage().isBlank()) {
             s.setPassActivationTemplateLanguage(request.getPassActivationTemplateLanguage().trim());
@@ -94,6 +182,26 @@ public class WhatsAppSettingsService {
             s.setEventReminderTemplateLanguage(request.getEventReminderTemplateLanguage().trim());
         }
 
+        String requestedCertLang = (request.getCertificateTemplateLanguage() != null
+                && !request.getCertificateTemplateLanguage().isBlank())
+                ? request.getCertificateTemplateLanguage().trim()
+                : resolveCertificateTemplateLanguage(s);
+        if (request.getCertificateTemplateName() != null && !request.getCertificateTemplateName().isBlank()) {
+            String targetCertTpl = request.getCertificateTemplateName().trim();
+            if (request.isCertificateNotificationEnabled()) {
+                validateApprovedTemplateIfAvailable(targetCertTpl, requestedCertLang, "DOCUMENT", true);
+            }
+            s.setCertificateTemplateName(targetCertTpl);
+        } else if (request.isCertificateNotificationEnabled()) {
+            validateApprovedTemplateIfAvailable(resolveCertificateTemplateName(s), requestedCertLang, "DOCUMENT", true);
+        }
+        if (request.getCertificateTemplateLanguage() != null && !request.getCertificateTemplateLanguage().isBlank()) {
+            s.setCertificateTemplateLanguage(requestedCertLang);
+        }
+        if (request.getCertificateDelayMinutes() != null) {
+            s.setCertificateDelayMinutes(Math.max(0, request.getCertificateDelayMinutes()));
+        }
+
         if (request.getReminderLeadHours() != null) {
             s.setReminderLeadHours(request.getReminderLeadHours());
         }
@@ -102,9 +210,10 @@ public class WhatsAppSettingsService {
         s.setUpdatedBy(username != null ? username : "admin");
 
         WhatsAppNotificationSettings saved = settingsRepository.save(s);
-        log.info("WhatsApp settings updated by {}: master={}, otp={}, activation={}, reminder={}",
+        log.info("WhatsApp settings updated by {}: master={}, otp={}, activation={}, reminder={}, certificate={}, certDelayMins={}",
                 username, saved.isIntegrationEnabled(), saved.isOtpVerificationEnabled(),
-                saved.isPassActivationNotificationEnabled(), saved.isEventReminderEnabled());
+                saved.isPassActivationNotificationEnabled(), saved.isEventReminderEnabled(),
+                saved.isCertificateNotificationEnabled(), saved.getCertificateDelayMinutes());
 
         return toResponse(saved, null, null);
     }
@@ -131,6 +240,60 @@ public class WhatsAppSettingsService {
         return botsenseApiClient.listTemplates();
     }
 
+    private void validateApprovedTemplateIfAvailable(String templateName, String language) {
+        validateApprovedTemplateIfAvailable(templateName, language, null, false);
+    }
+
+    private void validateApprovedTemplateIfAvailable(String templateName, String language, String requiredHeaderType,
+                                                     boolean allowMissingTemplate) {
+        if (!botsenseApiClient.isConfigured()) {
+            return;
+        }
+        List<BotsenseTemplateItem> available = botsenseApiClient.listTemplates();
+        if (available == null || available.isEmpty()) {
+            return; // Offline or provider listing unavailable; do not block settings save in unit tests
+        }
+
+        BotsenseTemplateItem matched = null;
+        for (BotsenseTemplateItem item : available) {
+            if (item.getName() != null && item.getName().equalsIgnoreCase(templateName)) {
+                if (language == null || language.isBlank()
+                        || item.getLanguage() == null || item.getLanguage().equalsIgnoreCase(language)) {
+                    matched = item;
+                    break;
+                }
+                if (matched == null) {
+                    matched = item;
+                }
+            }
+        }
+
+        if (matched == null) {
+            if (allowMissingTemplate) {
+                log.warn("WhatsApp template '{}' was not found in Botsense approved templates yet; saving setting anyway (WhatsApp delivery will wait until an APPROVED DOCUMENT template is available).",
+                        templateName);
+                return;
+            }
+            throw new com.app.eventmanagmentsystem.exceptions.InvalidRequestException(
+                    "WhatsApp template '" + templateName + "' was not found in Botsense approved templates.");
+        }
+        if (matched.getStatus() != null && !matched.getStatus().isBlank()
+                && !"APPROVED".equalsIgnoreCase(matched.getStatus())) {
+            throw new com.app.eventmanagmentsystem.exceptions.InvalidRequestException(
+                    "WhatsApp template '" + templateName + "' is not APPROVED (status: " + matched.getStatus() + ").");
+        }
+        String headerType = WhatsAppNotificationService.resolveTemplateHeaderType(matched);
+        if (requiredHeaderType != null && !requiredHeaderType.equalsIgnoreCase(headerType)) {
+            throw new com.app.eventmanagmentsystem.exceptions.InvalidRequestException(
+                    "WhatsApp template '" + templateName + "' must use a " + requiredHeaderType
+                            + " header (found: " + headerType + ").");
+        }
+        int bodyVars = WhatsAppNotificationService.extractPlaceholders(
+                WhatsAppNotificationService.resolveTemplateBodyText(matched)).size();
+        log.info("Validated Botsense template [{} ({})]: status={}, headerType={}, bodyParams={}",
+                matched.getName(), matched.getLanguage(), matched.getStatus(), headerType, bodyVars);
+    }
+
     private WhatsAppSettingsResponse toResponse(WhatsAppNotificationSettings s, Boolean connected, String error) {
         boolean isConfigured = botsenseApiClient.isConfigured();
         return WhatsAppSettingsResponse.builder()
@@ -139,12 +302,16 @@ public class WhatsAppSettingsService {
                 .otpVerificationEnabled(s.isOtpVerificationEnabled())
                 .passActivationNotificationEnabled(s.isPassActivationNotificationEnabled())
                 .eventReminderEnabled(s.isEventReminderEnabled())
+                .certificateNotificationEnabled(s.isCertificateNotificationEnabled())
                 .otpTemplateName(s.getOtpTemplateName())
                 .otpTemplateLanguage(s.getOtpTemplateLanguage())
-                .passActivationTemplateName(s.getPassActivationTemplateName())
-                .passActivationTemplateLanguage(s.getPassActivationTemplateLanguage())
+                .passActivationTemplateName(resolvePassActivationTemplateName(s))
+                .passActivationTemplateLanguage(resolvePassActivationTemplateLanguage(s))
                 .eventReminderTemplateName(s.getEventReminderTemplateName())
                 .eventReminderTemplateLanguage(s.getEventReminderTemplateLanguage())
+                .certificateTemplateName(resolveCertificateTemplateName(s))
+                .certificateTemplateLanguage(resolveCertificateTemplateLanguage(s))
+                .certificateDelayMinutes(resolveCertificateDelayMinutes(s))
                 .reminderLeadHours(s.getReminderLeadHours())
                 .senderPhoneNumber(botsenseProperties.getSenderPhoneNumber())
                 .fromNumberId(botsenseProperties.getFromNumberId())

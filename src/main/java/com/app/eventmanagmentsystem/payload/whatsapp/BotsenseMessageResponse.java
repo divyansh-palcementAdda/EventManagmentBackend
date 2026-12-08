@@ -48,6 +48,18 @@ public class BotsenseMessageResponse {
         @JsonProperty("error_subcode")
         private Integer errorSubcode;
 
+        @JsonProperty("error_data")
+        private java.util.Map<String, Object> errorData;
+
+        @JsonProperty("error_user_title")
+        private String errorUserTitle;
+
+        @JsonProperty("error_user_msg")
+        private String errorUserMsg;
+
+        @JsonProperty("fbtrace_id")
+        private String fbtraceId;
+
         private Integer httpStatus;
 
         public ErrorDetails(String message, String type, Integer httpStatus, String code) {
@@ -59,6 +71,22 @@ public class BotsenseMessageResponse {
 
         public ErrorDetails(String message, String type, Integer httpStatus) {
             this(message, type, httpStatus, null);
+        }
+
+        public String resolveDetailedMessage() {
+            String base = (message != null && !message.isBlank()) ? message.trim() : "";
+            String details = null;
+            if (errorData != null && errorData.get("details") != null) {
+                String d = errorData.get("details").toString().trim();
+                if (!d.isEmpty()) details = d;
+            }
+            if (details == null && errorUserMsg != null && !errorUserMsg.isBlank()) {
+                details = errorUserMsg.trim();
+            }
+            if (details != null && !base.contains(details)) {
+                return base.isEmpty() ? details : (base + " — " + details);
+            }
+            return base;
         }
     }
 

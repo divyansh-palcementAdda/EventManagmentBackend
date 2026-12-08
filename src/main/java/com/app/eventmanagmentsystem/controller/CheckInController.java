@@ -115,7 +115,7 @@ public class CheckInController {
 
     @Operation(
             summary = "Update goodies distribution status for check-in record",
-            description = "Authorized correction of goodies status for a specific check-in record. Requires CHECKIN_SCAN permission."
+            description = "Authorized correction of goodies status for a specific check-in record. Resetting goodies is restricted to administrators."
     )
     @PatchMapping("/{checkInId}/goodies")
     public ResponseEntity<ApiResponse<CheckInResponse>> updateGoodies(
@@ -123,5 +123,15 @@ public class CheckInController {
             @RequestParam boolean goodiesProvided) {
         CheckInResponse response = checkInService.updateGoodiesStatus(checkInId, goodiesProvided);
         return ResponseEntity.ok(ApiResponse.success("Goodies status updated successfully", response));
+    }
+
+    @Operation(
+            summary = "Get unique attendee goodies distribution report for an event",
+            description = "Returns unique checked-in attendee counts, deduplicated goodies distributed count, and per-attendee issuance details."
+    )
+    @GetMapping("/goodies/report")
+    public ResponseEntity<ApiResponse<EventGoodiesReportResponse>> getGoodiesReport(
+            @RequestParam UUID eventId) {
+        return ResponseEntity.ok(ApiResponse.success(checkInService.getEventGoodiesReport(eventId)));
     }
 }

@@ -62,6 +62,7 @@ import com.app.eventmanagmentsystem.repository.AttendeeRepository;
 import com.app.eventmanagmentsystem.repository.CheckInRepository;
 import com.app.eventmanagmentsystem.repository.EmailOutboxRepository;
 import com.app.eventmanagmentsystem.repository.EventDayRepository;
+import com.app.eventmanagmentsystem.repository.EventGoodiesRepository;
 import com.app.eventmanagmentsystem.repository.EventPassCategoryRepository;
 import com.app.eventmanagmentsystem.repository.EventPassRepository;
 import com.app.eventmanagmentsystem.repository.EventRepository;
@@ -89,6 +90,7 @@ public class BulkPassService {
     private final AuditLogService auditLogService;
     private final WhatsAppNotificationService whatsAppNotificationService;
     private final EventPassCategoryRepository eventPassCategoryRepository;
+    private final EventGoodiesRepository eventGoodiesRepository;
 
     @PreAuthorize("hasAuthority('PASS_VIEW')")
     @Transactional(readOnly = true)
@@ -371,8 +373,17 @@ public class BulkPassService {
 
         List<PassStatsResponse.CategoryStats> categoriesList = new ArrayList<>(orderedCategories);
 
-        long goodiesProvided = checkInRepository.countGoodiesProvidedByEventId(eventId);
-        long goodiesNotProvided = Math.max(0, checkedIn - goodiesProvided);
+        long uniqueCheckedInAttendees = checkInRepository.countUniqueCheckedInAttendeesByEvent(eventId);
+        long uniqueGoodiesProvided = eventGoodiesRepository.countUniqueAttendeesWithGoodiesByEventId(eventId)
+                + checkInRepository.countUniqueNoAttendeeGoodiesByEvent(eventId);
+        long uniqueGoodiesNotProvided = Math.max(0, uniqueCheckedInAttendees - uniqueGoodiesProvided);
+
+        long goodiesProvided = eventDayId != null
+                ? checkInRepository.countGoodiesProvidedByEventIdAndEventDayId(eventId, eventDayId)
+                : uniqueGoodiesProvided;
+        long goodiesNotProvided = eventDayId != null
+                ? Math.max(0, checkedIn - goodiesProvided)
+                : uniqueGoodiesNotProvided;
 
         return PassStatsResponse.builder()
                 .eventId(event.getId())
@@ -385,6 +396,9 @@ public class BulkPassService {
                 .checkedInCount(checkedIn)
                 .goodiesProvidedCount(goodiesProvided)
                 .goodiesNotProvidedCount(goodiesNotProvided)
+                .totalUniqueAttendeesCheckedIn(uniqueCheckedInAttendees)
+                .uniqueAttendeesWithGoodies(uniqueGoodiesProvided)
+                .uniqueAttendeesWithoutGoodies(uniqueGoodiesNotProvided)
                 .categoryStats(categoryStats)
                 .categories(categoriesList)
                 .dayStats(dayStatsList)

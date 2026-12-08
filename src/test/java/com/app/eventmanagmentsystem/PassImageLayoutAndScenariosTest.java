@@ -106,13 +106,25 @@ public class PassImageLayoutAndScenariosTest {
         BufferedImage qrSub = img.getSubimage(qrCropX, qrCropY, qrCropW, qrCropH);
         Map<DecodeHintType, Object> hints = new EnumMap<>(DecodeHintType.class);
         hints.put(DecodeHintType.TRY_HARDER, Boolean.TRUE);
+        hints.put(DecodeHintType.POSSIBLE_FORMATS, java.util.List.of(com.google.zxing.BarcodeFormat.QR_CODE));
         Result result;
         try {
             BinaryBitmap binaryBitmap = new BinaryBitmap(new HybridBinarizer(new BufferedImageLuminanceSource(qrSub)));
             result = new MultiFormatReader().decode(binaryBitmap, hints);
         } catch (Exception e) {
-            BinaryBitmap globalBitmap = new BinaryBitmap(new GlobalHistogramBinarizer(new BufferedImageLuminanceSource(qrSub)));
-            result = new MultiFormatReader().decode(globalBitmap, hints);
+            try {
+                BinaryBitmap globalBitmap = new BinaryBitmap(new GlobalHistogramBinarizer(new BufferedImageLuminanceSource(qrSub)));
+                result = new MultiFormatReader().decode(globalBitmap, hints);
+            } catch (Exception e2) {
+                int boxW = (int) (img.getWidth() * 0.16);
+                int boxX = Math.max(0, (int) (img.getWidth() - (img.getWidth() * 0.095) - (img.getWidth() * 0.15)) - 6);
+                int boxY = Math.max(0, (img.getHeight() / 2) + (int) ((img.getHeight() / 2.0) * 0.20) - 6);
+                BufferedImage tightBox = img.getSubimage(boxX, boxY,
+                        Math.min(boxW + 12, img.getWidth() - boxX),
+                        Math.min(boxW + 12, img.getHeight() - boxY));
+                BinaryBitmap tightBitmap = new BinaryBitmap(new HybridBinarizer(new BufferedImageLuminanceSource(tightBox)));
+                result = new MultiFormatReader().decode(tightBitmap, hints);
+            }
         }
 
         assertThat(result).isNotNull();

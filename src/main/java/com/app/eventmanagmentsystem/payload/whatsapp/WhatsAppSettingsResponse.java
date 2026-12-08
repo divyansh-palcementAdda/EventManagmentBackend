@@ -17,6 +17,7 @@ public class WhatsAppSettingsResponse {
     private boolean otpVerificationEnabled;
     private boolean passActivationNotificationEnabled;
     private boolean eventReminderEnabled;
+    private boolean certificateNotificationEnabled;
 
     private String otpTemplateName;
     private String otpTemplateLanguage;
@@ -26,6 +27,10 @@ public class WhatsAppSettingsResponse {
 
     private String eventReminderTemplateName;
     private String eventReminderTemplateLanguage;
+
+    private String certificateTemplateName;
+    private String certificateTemplateLanguage;
+    private int certificateDelayMinutes;
 
     private int reminderLeadHours;
 

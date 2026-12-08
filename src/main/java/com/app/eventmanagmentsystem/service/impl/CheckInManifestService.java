@@ -4,6 +4,7 @@ import com.app.eventmanagmentsystem.exceptions.EventAccessDeniedException;
 import com.app.eventmanagmentsystem.exceptions.ResourceNotFoundException;
 import com.app.eventmanagmentsystem.model.Event;
 import com.app.eventmanagmentsystem.model.EventDay;
+import com.app.eventmanagmentsystem.model.EventGoodiesIssuance;
 import com.app.eventmanagmentsystem.model.EventPass;
 import com.app.eventmanagmentsystem.payload.checkin.CheckInManifestResponse;
 import com.app.eventmanagmentsystem.payload.checkin.CheckInManifestStatusResponse;
@@ -44,6 +45,7 @@ public class CheckInManifestService {
     private final EventDayRepository eventDayRepository;
     private final EventPassRepository passRepository;
     private final CheckInRepository checkInRepository;
+    private final EventGoodiesRepository eventGoodiesRepository;
     private final EventGatekeeperRepository gatekeeperRepository;
 
     @PreAuthorize("hasAuthority('CHECKIN_SCAN')")
@@ -100,6 +102,7 @@ public class CheckInManifestService {
         Map<UUID, List<UUID>> validDaysByPass = new HashMap<>();
         Map<UUID, List<UUID>> checkedInDaysByPass = new HashMap<>();
         Map<UUID, List<UUID>> goodiesDaysByPass = new HashMap<>();
+        Map<UUID, EventGoodiesIssuance> goodiesByAttendee = new HashMap<>();
 
         if (!passIds.isEmpty()) {
             for (Object[] row : passRepository.findValidDayMappingsByPassIds(passIds)) {
@@ -117,22 +120,46 @@ public class CheckInManifestService {
                     goodiesDaysByPass.computeIfAbsent(passId, k -> new ArrayList<>()).add(dayId);
                 }
             }
+
+            Set<UUID> attendeeIds = passes.stream()
+                    .map(EventPass::getAttendee)
+                    .filter(Objects::nonNull)
+                    .map(com.app.eventmanagmentsystem.model.Attendee::getId)
+                    .filter(Objects::nonNull)
+                    .collect(Collectors.toSet());
+            if (!attendeeIds.isEmpty()) {
+                for (EventGoodiesIssuance issuance : eventGoodiesRepository
+                        .findAllProvidedByEventIdAndAttendeeIdIn(eventId, attendeeIds)) {
+                    if (issuance.getAttendee() != null && issuance.getAttendee().getId() != null) {
+                        goodiesByAttendee.put(issuance.getAttendee().getId(), issuance);
+                    }
+                }
+            }
         }
 
         List<CheckInManifestResponse.ManifestPassItem> items = passes.stream()
-                .map(p -> CheckInManifestResponse.ManifestPassItem.builder()
-                        .passId(p.getId())
-                        .passNumber(p.getPassNumber())
-                        .uniqueCode(p.getUniqueCode())
-                        .tokenHash(p.getTokenHash())
-                        .category(p.getCategory())
-                        .status(p.getStatus() != null ? p.getStatus().name() : "NOT_ACTIVATED")
-                        .qrRequired(p.getTokenHash() != null && !p.getTokenHash().isBlank())
-                        .validDayIds(validDaysByPass.getOrDefault(p.getId(), Collections.emptyList()))
-                        .checkedInDayIds(checkedInDaysByPass.getOrDefault(p.getId(), Collections.emptyList()))
-                        .goodiesProvidedDayIds(goodiesDaysByPass.getOrDefault(p.getId(), Collections.emptyList()))
-                        .updatedAt(p.getUpdatedAt())
-                        .build())
+                .map(p -> {
+                    UUID attId = p.getAttendee() != null ? p.getAttendee().getId() : null;
+                    EventGoodiesIssuance attGoodies = attId != null ? goodiesByAttendee.get(attId) : null;
+                    boolean hasPassGoodies = !goodiesDaysByPass.getOrDefault(p.getId(), Collections.emptyList()).isEmpty();
+                    boolean alreadyProvidedForAttendee = attGoodies != null || hasPassGoodies;
+                    return CheckInManifestResponse.ManifestPassItem.builder()
+                            .passId(p.getId())
+                            .passNumber(p.getPassNumber())
+                            .uniqueCode(p.getUniqueCode())
+                            .tokenHash(p.getTokenHash())
+                            .category(p.getCategory())
+                            .status(p.getStatus() != null ? p.getStatus().name() : "NOT_ACTIVATED")
+                            .qrRequired(p.getTokenHash() != null && !p.getTokenHash().isBlank())
+                            .validDayIds(validDaysByPass.getOrDefault(p.getId(), Collections.emptyList()))
+                            .checkedInDayIds(checkedInDaysByPass.getOrDefault(p.getId(), Collections.emptyList()))
+                            .goodiesProvidedDayIds(goodiesDaysByPass.getOrDefault(p.getId(), Collections.emptyList()))
+                            .goodiesAlreadyProvidedForAttendee(alreadyProvidedForAttendee)
+                            .attendeeGoodiesProvidedAt(attGoodies != null ? attGoodies.getProvidedAt() : null)
+                            .attendeeGoodiesProvidedByName(attGoodies != null ? attGoodies.getProvidedByName() : null)
+                            .updatedAt(p.getUpdatedAt())
+                            .build();
+                })
                 .collect(Collectors.toList());
 
         long totalEventPasses = passRepository.countByEventId(eventId);

@@ -84,38 +84,53 @@ public class WhatsAppNotificationService {
         }
 
         try {
+            EventPass resolvedPass = (pass.getId() != null)
+                    ? eventPassRepository.findByIdWithEventAndDays(pass.getId()).orElse(pass)
+                    : pass;
+            Event passEvent = resolvedPass.getEvent();
+
             java.util.Set<EventDay> validDays = null;
             try {
-                validDays = pass.getValidDays();
+                validDays = resolvedPass.getValidDays();
             } catch (Exception ignored) {}
 
             List<EventDay> eventDays = null;
-            if ((validDays == null || validDays.isEmpty()) && pass.getEvent() != null) {
+            if ((validDays == null || validDays.isEmpty()) && passEvent != null) {
                 try {
-                    eventDays = eventDayRepository.findByEventIdOrderByDayNumberAsc(pass.getEvent().getId());
+                    eventDays = eventDayRepository.findByEventIdOrderByDayNumberAsc(passEvent.getId());
                 } catch (Exception ignored) {}
             }
             String eligibilityDate = com.app.eventmanagmentsystem.util.PassDateFormatter.formatEligibilityDate(
-                    validDays, pass.getEvent(), eventDays);
+                    validDays, passEvent, eventDays);
+
+            String resolvedTemplateName = settingsService.resolvePassActivationTemplateName(settings);
+            String resolvedTemplateLanguage = settingsService.resolvePassActivationTemplateLanguage(settings);
+            String configSource = settingsService.resolvePassActivationConfigSource();
+            String configVersion = botsenseProperties.getTemplateConfigVersion() != null
+                    ? botsenseProperties.getTemplateConfigVersion()
+                    : "v2";
 
             Map<String, Object> payloadMap = new HashMap<>();
-            payloadMap.put("passId", pass.getId().toString());
-            payloadMap.put("passNumber", pass.getPassNumber());
-            payloadMap.put("category", pass.getCategory());
-            payloadMap.put("eventId", pass.getEvent() != null ? pass.getEvent().getId().toString() : "");
-            payloadMap.put("eventName", pass.getEvent() != null ? pass.getEvent().getName() : "");
-            payloadMap.put("venue", pass.getEvent() != null ? pass.getEvent().getVenue() : "");
+            payloadMap.put("passId", resolvedPass.getId().toString());
+            payloadMap.put("passNumber", resolvedPass.getPassNumber());
+            payloadMap.put("category", resolvedPass.getCategory());
+            payloadMap.put("eventId", passEvent != null ? passEvent.getId().toString() : "");
+            payloadMap.put("eventName", passEvent != null ? passEvent.getName() : "");
+            payloadMap.put("venue", passEvent != null ? passEvent.getVenue() : "");
             payloadMap.put("attendeeName", attendee.getFullName());
             payloadMap.put("date", eligibilityDate);
             payloadMap.put("eligibilityDate", eligibilityDate);
+            payloadMap.put("templateLanguage", resolvedTemplateLanguage);
+            payloadMap.put("configSource", configSource);
+            payloadMap.put("configVersion", configVersion);
 
             WhatsAppOutbox outbox = WhatsAppOutbox.builder()
                     .recipientMobile(BotsenseApiClient.formatPhoneNumber(mobile))
                     .recipientName(attendee.getFullName())
                     .notificationType(WhatsAppNotificationType.PASS_ACTIVATION)
-                    .referenceId(pass.getId().toString())
-                    .event(pass.getEvent())
-                    .templateName(settings.getPassActivationTemplateName())
+                    .referenceId(resolvedPass.getId().toString())
+                    .event(passEvent)
+                    .templateName(resolvedTemplateName)
                     .payload(objectMapper.writeValueAsString(payloadMap))
                     .status(WhatsAppOutboxStatus.PENDING)
                     .maxAttempts(5)
@@ -123,7 +138,11 @@ public class WhatsAppNotificationService {
 
             try {
                 outboxRepository.save(outbox);
-                log.info("Enqueued pass activation WhatsApp message for pass {} to {}", pass.getPassNumber(), mobile);
+                log.info("WHATSAPP_TEMPLATE_SELECTED eventId={} passId={} templateName={} language={} configSource={} configVersion={}",
+                        passEvent != null ? passEvent.getId() : null,
+                        resolvedPass.getId(), resolvedTemplateName, resolvedTemplateLanguage, configSource, configVersion);
+                log.info("Enqueued pass activation WhatsApp message for pass {} to {}",
+                        resolvedPass.getPassNumber(), BotsenseApiClient.maskPhone(mobile));
                 return true;
             } catch (org.springframework.dao.DataIntegrityViolationException e) {
                 log.info("Concurrent activation enqueue detected for pass {} — benign duplicate ignored", pass.getId());
@@ -230,15 +249,21 @@ public class WhatsAppNotificationService {
 
         // Fetch live template definition from Botsense (best-effort; never blocks send if listTemplates fails)
         BotsenseTemplateItem liveTemplate = resolveLiveTemplate(templateName, request.getTemplateLanguage());
+        if (liveTemplate != null && liveTemplate.getStatus() != null && !liveTemplate.getStatus().isBlank()
+                && !"APPROVED".equalsIgnoreCase(liveTemplate.getStatus())) {
+            throw new InvalidRequestException("WhatsApp template '" + templateName
+                    + "' is not APPROVED (status: " + liveTemplate.getStatus() + ").");
+        }
 
+        String activePassTpl = settingsService.resolvePassActivationTemplateName(settings);
         String templateLanguage = request.getTemplateLanguage();
         if ((templateLanguage == null || templateLanguage.isBlank()) && liveTemplate != null
                 && liveTemplate.getLanguage() != null && !liveTemplate.getLanguage().isBlank()) {
             templateLanguage = liveTemplate.getLanguage();
         }
         if (templateLanguage == null || templateLanguage.isBlank()) {
-            if (templateName.equalsIgnoreCase(settings.getPassActivationTemplateName())) {
-                templateLanguage = settings.getPassActivationTemplateLanguage();
+            if (templateName.equalsIgnoreCase(activePassTpl)) {
+                templateLanguage = settingsService.resolvePassActivationTemplateLanguage(settings);
             } else if (templateName.equalsIgnoreCase(settings.getEventReminderTemplateName())) {
                 templateLanguage = settings.getEventReminderTemplateLanguage();
             } else {
@@ -266,15 +291,38 @@ public class WhatsAppNotificationService {
 
         String eligibilityDate = resolveEligibilityDate(passEntity);
 
-        // Determine effective header type from live Botsense template (falling back to request hints)
+        // Determine effective header type from explicit override or live Botsense template.
+        // Only fall back to request hints when live template metadata is unavailable ("UNKNOWN");
+        // if live template explicitly has NONE header, never force an image header (prevents #132012).
+        String configuredHeaderOverride = (templateName.equalsIgnoreCase(activePassTpl)
+                && botsenseProperties.getPassActivationHeaderType() != null)
+                ? botsenseProperties.getPassActivationHeaderType().trim().toUpperCase()
+                : "AUTO";
         String liveHeaderType = resolveTemplateHeaderType(liveTemplate);
-        String effectiveHeaderType = !"NONE".equals(liveHeaderType)
-                ? liveHeaderType
-                : (Boolean.TRUE.equals(request.getUsePassImageHeader())
-                    ? "IMAGE"
-                    : (request.getHeaderMediaType() != null && !request.getHeaderMediaType().isBlank()
-                        ? request.getHeaderMediaType().trim().toUpperCase()
-                        : "NONE"));
+        if (!"AUTO".equals(configuredHeaderOverride) && !configuredHeaderOverride.isBlank()) {
+            liveHeaderType = configuredHeaderOverride;
+        }
+        String effectiveHeaderType;
+        if (!"UNKNOWN".equals(liveHeaderType)) {
+            effectiveHeaderType = liveHeaderType;
+        } else if (Boolean.TRUE.equals(request.getUsePassImageHeader())) {
+            effectiveHeaderType = "IMAGE";
+        } else if (request.getHeaderMediaType() != null && !request.getHeaderMediaType().isBlank()) {
+            effectiveHeaderType = request.getHeaderMediaType().trim().toUpperCase();
+        } else {
+            effectiveHeaderType = "NONE";
+        }
+
+        if (liveTemplate != null) {
+            log.info("Resolved live template [{} ({})]: templateType={}, headerType={}, liveHeaderType={}, paramFormat={}, hasComponents={}, bodyLen={}",
+                    liveTemplate.getName(), liveTemplate.getLanguage(), liveTemplate.getTemplateType(),
+                    liveTemplate.getHeaderType(), liveHeaderType, liveTemplate.getParameterFormat(),
+                    liveTemplate.getComponents() != null && !liveTemplate.getComponents().isEmpty(),
+                    resolveTemplateBodyText(liveTemplate).length());
+        } else {
+            log.info("Live template [{} ({})] not found in Botsense listTemplates(); falling back to request hints (effectiveHeaderType={})",
+                    templateName, templateLanguage, effectiveHeaderType);
+        }
 
         List<BotsenseMessageRequest.Component> components = new ArrayList<>();
 
@@ -288,33 +336,52 @@ public class WhatsAppNotificationService {
                 }
                 imageLink = resolveMediaBaseUrl(requestPublicBaseUrl) + "/api/v1/passes/" + resolvedPassId + "/whatsapp-pass-image";
             }
-            if (!imageLink.isBlank()) {
-                components.add(BotsenseMessageRequest.Component.builder()
-                        .type("header")
-                        .parameters(List.of(
-                                BotsenseMessageRequest.Parameter.builder()
-                                        .type("image")
-                                        .image(BotsenseMessageRequest.MediaContent.builder()
-                                                .link(imageLink)
-                                                .build())
-                                        .build()
-                        ))
-                        .build());
+            if (imageLink.isBlank()) {
+                throw new InvalidRequestException("Template '" + templateName + "' requires an IMAGE header, but neither passId/attendeeId nor headerValue (image URL) was provided.");
             }
+            components.add(BotsenseMessageRequest.Component.builder()
+                    .type("header")
+                    .parameters(List.of(
+                            BotsenseMessageRequest.Parameter.builder()
+                                    .type("image")
+                                    .image(BotsenseMessageRequest.MediaContent.builder()
+                                            .link(imageLink)
+                                            .build())
+                                    .build()
+                    ))
+                    .build());
+        } else if ("VIDEO".equals(effectiveHeaderType)) {
+            String videoLink = request.getHeaderValue() != null ? request.getHeaderValue().trim() : "";
+            if (videoLink.isBlank()) {
+                throw new InvalidRequestException("Template '" + templateName + "' requires a VIDEO header URL (headerValue).");
+            }
+            components.add(BotsenseMessageRequest.Component.builder()
+                    .type("header")
+                    .parameters(List.of(
+                            BotsenseMessageRequest.Parameter.builder()
+                                    .type("video")
+                                    .video(BotsenseMessageRequest.MediaContent.builder()
+                                            .link(videoLink)
+                                            .build())
+                                    .build()
+                    ))
+                    .build());
         } else if ("DOCUMENT".equals(effectiveHeaderType)) {
-            if (request.getHeaderValue() != null && !request.getHeaderValue().isBlank()) {
-                components.add(BotsenseMessageRequest.Component.builder()
-                        .type("header")
-                        .parameters(List.of(
-                                BotsenseMessageRequest.Parameter.builder()
-                                        .type("document")
-                                        .document(BotsenseMessageRequest.DocumentContent.builder()
-                                                .link(request.getHeaderValue().trim())
-                                                .build())
-                                        .build()
-                        ))
-                        .build());
+            String docLink = request.getHeaderValue() != null ? request.getHeaderValue().trim() : "";
+            if (docLink.isBlank()) {
+                throw new InvalidRequestException("Template '" + templateName + "' requires a DOCUMENT header URL (headerValue).");
             }
+            components.add(BotsenseMessageRequest.Component.builder()
+                    .type("header")
+                    .parameters(List.of(
+                            BotsenseMessageRequest.Parameter.builder()
+                                    .type("document")
+                                    .document(BotsenseMessageRequest.DocumentContent.builder()
+                                            .link(docLink)
+                                            .build())
+                                    .build()
+                    ))
+                    .build());
         } else if ("TEXT".equals(effectiveHeaderType)) {
             String liveHeaderText = resolveTemplateHeaderText(liveTemplate);
             List<String> headerPlaceholders = extractPlaceholders(liveHeaderText);
@@ -339,8 +406,8 @@ public class WhatsAppNotificationService {
 
         // 2. Body Parameters (handles positional {{1}}, named {{name}}, and zero-param templates)
         List<String> reqBodyParams = request.getBodyParameters();
-        if (liveTemplate != null) {
-            String liveBodyText = resolveTemplateBodyText(liveTemplate);
+        String liveBodyText = liveTemplate != null ? resolveTemplateBodyText(liveTemplate) : "";
+        if (liveTemplate != null && !liveBodyText.isBlank()) {
             List<String> bodyPlaceholders = extractPlaceholders(liveBodyText);
             boolean isNamed = isNamedTemplate(liveTemplate, bodyPlaceholders);
 
@@ -366,7 +433,7 @@ public class WhatsAppNotificationService {
                         .build());
             }
         } else {
-            // Fallback when Botsense template list isn't available (e.g. unit tests / offline)
+            // Fallback when Botsense template list or body text isn't available
             if (reqBodyParams != null && !reqBodyParams.isEmpty()) {
                 List<BotsenseMessageRequest.Parameter> paramsList = new ArrayList<>();
                 for (String param : reqBodyParams) {
@@ -451,15 +518,21 @@ public class WhatsAppNotificationService {
 
         if (isSuccess) {
             status = "SENT";
+            log.info("Botsense accepted WhatsApp template [{} ({})] for {}: providerMessageId={}",
+                    templateName, templateLanguage, BotsenseApiClient.maskPhone(formattedMobile), providerMsgId);
         } else {
             BotsenseMessageResponse.ErrorDetails err = response != null ? response.getError() : null;
             errorCode = err != null && err.getCode() != null ? err.getCode() : "SEND_FAILED";
-            errorMessage = err != null && err.getMessage() != null
-                    ? err.getMessage()
+            String detailed = err != null ? err.resolveDetailedMessage() : null;
+            errorMessage = (detailed != null && !detailed.isBlank())
+                    ? detailed
                     : "Botsense API failed to accept template message.";
             boolean isTimeout = "READ_TIMEOUT".equalsIgnoreCase(errorCode)
                     || (err != null && Integer.valueOf(504).equals(err.getHttpStatus()));
             status = isTimeout ? "UNKNOWN" : "FAILED";
+            log.warn("Botsense rejected/failed WhatsApp template [{} ({})] for {}: status={}, errorCode={}, errorMessage={}",
+                    templateName, templateLanguage, BotsenseApiClient.maskPhone(formattedMobile),
+                    status, errorCode, errorMessage);
         }
 
         WhatsAppNotificationType notifType = request.getNotificationType() != null
@@ -521,33 +594,66 @@ public class WhatsAppNotificationService {
         return null;
     }
 
-    private String resolveTemplateHeaderType(BotsenseTemplateItem tpl) {
-        if (tpl == null) return "NONE";
-        if (tpl.getComponents() != null) {
+    public static String resolveTemplateHeaderType(BotsenseTemplateItem tpl) {
+        if (tpl == null) return "UNKNOWN";
+        String resolved = "UNKNOWN";
+        if (tpl.getComponents() != null && !tpl.getComponents().isEmpty()) {
             for (Map<String, Object> comp : tpl.getComponents()) {
                 Object type = comp.get("type");
                 if (type != null && "HEADER".equalsIgnoreCase(type.toString())) {
-                    Object fmt = comp.get("format");
+                    Object fmt = comp.get("format") != null ? comp.get("format") : comp.get("header_type");
+                    if (fmt == null) fmt = comp.get("headerType");
+                    if (fmt == null) fmt = comp.get("sub_type");
+                    if (fmt == null) fmt = comp.get("media_type");
                     if (fmt != null && !fmt.toString().isBlank()) {
-                        return fmt.toString().trim().toUpperCase();
+                        resolved = fmt.toString().trim().toUpperCase();
+                        break;
+                    }
+                    if (comp.get("example") instanceof Map<?, ?> ex && ex.get("header_handle") != null) {
+                        return "IMAGE";
+                    }
+                    if (comp.get("text") != null && !comp.get("text").toString().isBlank()) {
+                        return "TEXT";
                     }
                 }
             }
-        }
-        if (tpl.getHeaderType() != null && !tpl.getHeaderType().isBlank()
-                && !"NONE".equalsIgnoreCase(tpl.getHeaderType())) {
-            return tpl.getHeaderType().trim().toUpperCase();
-        }
-        if (tpl.getTemplateType() != null && !tpl.getTemplateType().isBlank()) {
-            String tt = tpl.getTemplateType().trim().toUpperCase();
-            if ("IMAGE".equals(tt) || "DOCUMENT".equals(tt) || "VIDEO".equals(tt) || "MEDIA".equals(tt)) {
-                return tt;
+            if ("UNKNOWN".equals(resolved)
+                    && (tpl.getHeaderType() == null || tpl.getHeaderType().isBlank() || "NONE".equalsIgnoreCase(tpl.getHeaderType()))) {
+                if (tpl.getTemplateType() == null || "TEXT".equalsIgnoreCase(tpl.getTemplateType())
+                        || "STANDARD".equalsIgnoreCase(tpl.getTemplateType()) || "NONE".equalsIgnoreCase(tpl.getTemplateType())) {
+                    resolved = "NONE";
+                }
             }
         }
-        return "NONE";
+        if ("UNKNOWN".equals(resolved) && tpl.getHeaderType() != null && !tpl.getHeaderType().isBlank()) {
+            String ht = tpl.getHeaderType().trim().toUpperCase();
+            if ("NONE".equals(ht) || "IMAGE".equals(ht) || "MEDIA".equals(ht)
+                    || "VIDEO".equals(ht) || "DOCUMENT".equals(ht) || "TEXT".equals(ht)) {
+                resolved = ht;
+            }
+        }
+        if ("UNKNOWN".equals(resolved) && tpl.getTemplateType() != null && !tpl.getTemplateType().isBlank()) {
+            String tt = tpl.getTemplateType().trim().toUpperCase();
+            if ("IMAGE".equals(tt) || "DOCUMENT".equals(tt) || "VIDEO".equals(tt) || "MEDIA".equals(tt)) {
+                resolved = tt;
+            } else if ("TEXT".equals(tt) || "STANDARD".equals(tt)) {
+                resolved = "NONE";
+            }
+        }
+        if ("UNKNOWN".equals(resolved) && tpl.getHeader() != null && !tpl.getHeader().isBlank()) {
+            resolved = "TEXT";
+        }
+        // Known RCF pass-image utility templates where Botsense /templates may omit HEADER metadata
+        if (("NONE".equals(resolved) || "UNKNOWN".equals(resolved))
+                && tpl.getName() != null
+                && ("rcf_activation_01".equalsIgnoreCase(tpl.getName())
+                    || "rcf_activation_pass".equalsIgnoreCase(tpl.getName()))) {
+            return "IMAGE";
+        }
+        return resolved;
     }
 
-    private String resolveTemplateHeaderText(BotsenseTemplateItem tpl) {
+    public static String resolveTemplateHeaderText(BotsenseTemplateItem tpl) {
         if (tpl == null) return "";
         if (tpl.getHeader() != null && !tpl.getHeader().isBlank()) {
             return tpl.getHeader();
@@ -563,7 +669,7 @@ public class WhatsAppNotificationService {
         return "";
     }
 
-    private String resolveTemplateBodyText(BotsenseTemplateItem tpl) {
+    public static String resolveTemplateBodyText(BotsenseTemplateItem tpl) {
         if (tpl == null) return "";
         if (tpl.getBody() != null && !tpl.getBody().isBlank()) {
             return tpl.getBody();
@@ -579,29 +685,28 @@ public class WhatsAppNotificationService {
         return "";
     }
 
-    private List<String> extractPlaceholders(String text) {
+    public static List<String> extractPlaceholders(String text) {
         if (text == null || text.isBlank()) return List.of();
         Set<String> ordered = new LinkedHashSet<>();
         Matcher matcher = PLACEHOLDER_PATTERN.matcher(text);
         while (matcher.find()) {
             ordered.add(matcher.group(1));
         }
-        return new ArrayList<>(ordered);
+        List<String> keys = new ArrayList<>(ordered);
+        if (!keys.isEmpty() && keys.stream().allMatch(k -> k.matches("\\d+"))) {
+            keys.sort((a, b) -> Integer.compare(Integer.parseInt(a), Integer.parseInt(b)));
+        }
+        return keys;
     }
 
-    private boolean isNamedTemplate(BotsenseTemplateItem tpl, List<String> placeholders) {
-        if (tpl != null && "NAMED".equalsIgnoreCase(tpl.getParameterFormat())) {
-            return true;
+    public static boolean isNamedTemplate(BotsenseTemplateItem tpl, List<String> placeholders) {
+        if (placeholders != null && !placeholders.isEmpty()) {
+            return placeholders.stream().anyMatch(p -> !p.matches("\\d+"));
         }
-        for (String p : placeholders) {
-            if (!p.matches("\\d+")) {
-                return true;
-            }
-        }
-        return false;
+        return tpl != null && "NAMED".equalsIgnoreCase(tpl.getParameterFormat());
     }
 
-    private List<Integer> resolveDynamicUrlButtonIndices(BotsenseTemplateItem tpl) {
+    public static List<Integer> resolveDynamicUrlButtonIndices(BotsenseTemplateItem tpl) {
         if (tpl == null) return List.of();
         List<Map<String, Object>> buttons = tpl.getButtons();
         if ((buttons == null || buttons.isEmpty()) && tpl.getComponents() != null) {
@@ -677,20 +782,29 @@ public class WhatsAppNotificationService {
                 && !requestPublicBaseUrl.contains("localhost")
                 && !requestPublicBaseUrl.contains("127.0.0.1")) {
             if (configured == null || configured.isBlank() || configured.contains("event.areyoureporting.com")) {
-                return requestPublicBaseUrl.replaceAll("/+$", "");
+                return sanitizePublicBaseUrl(requestPublicBaseUrl);
             }
         }
         String baseUrl = (configured != null && !configured.isBlank())
                 ? configured
                 : "https://event.areyoureporting.com";
-        return baseUrl.replaceAll("/+$", "");
+        return sanitizePublicBaseUrl(baseUrl);
+    }
+
+    public static String sanitizePublicBaseUrl(String rawUrl) {
+        if (rawUrl == null) return "";
+        String cleaned = rawUrl.trim().replaceAll("/+$", "");
+        // Strip mismatched or default HTTP/HTTPS ports (:80 / :443) so Meta never attempts TLS on port 80
+        cleaned = cleaned.replaceFirst("^(https://[^/:]+):(?:80|443)(?=/|$)", "$1");
+        cleaned = cleaned.replaceFirst("^(http://[^/:]+):(?:80|443)(?=/|$)", "$1");
+        return cleaned;
     }
 
     /**
      * Meta WhatsApp Cloud API rejects template text parameters that are empty,
      * contain newlines/tabs, or have 4+ consecutive spaces (#132012 / #131008).
      */
-    private String sanitizeMetaTextParam(String value) {
+    public static String sanitizeMetaTextParam(String value) {
         if (value == null) return "-";
         String cleaned = value
                 .replaceAll("[\\r\\n\\t]+", " ")
