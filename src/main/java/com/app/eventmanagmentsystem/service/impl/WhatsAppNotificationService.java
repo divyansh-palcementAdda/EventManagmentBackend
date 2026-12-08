@@ -650,6 +650,12 @@ public class WhatsAppNotificationService {
                     || "rcf_activation_pass".equalsIgnoreCase(tpl.getName()))) {
             return "IMAGE";
         }
+        // Known RCF certificate PDF utility template where Botsense /templates may omit HEADER metadata
+        if (("NONE".equals(resolved) || "UNKNOWN".equals(resolved))
+                && tpl.getName() != null
+                && "rcf_checkin_certificate_0812".equalsIgnoreCase(tpl.getName().trim())) {
+            return "DOCUMENT";
+        }
         return resolved;
     }
 

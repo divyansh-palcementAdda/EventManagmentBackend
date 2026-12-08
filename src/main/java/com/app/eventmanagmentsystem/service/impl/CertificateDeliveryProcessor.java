@@ -600,7 +600,7 @@ public class CertificateDeliveryProcessor {
         }
         return (settings != null && settings.getCertificateTemplateName() != null && !settings.getCertificateTemplateName().isBlank())
                 ? settings.getCertificateTemplateName().trim()
-                : "rcf_certificate_01";
+                : "rcf_checkin_certificate_0812";
     }
 
     private String resolveCertificateTemplateLanguage(WhatsAppNotificationSettings settings) {

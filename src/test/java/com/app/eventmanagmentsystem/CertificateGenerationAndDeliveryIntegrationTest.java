@@ -586,14 +586,22 @@ public class CertificateGenerationAndDeliveryIntegrationTest {
         PassResponse pass15Min = createAndActivatePass(event, "Dynamic Delay", "delay15@rcf.test", "9811100005");
 
         authenticateAs(superAdminDetails);
-        // Simulate live Botsense catalog only containing activation template (certificate template not yet created)
+        // Simulate live Botsense catalog containing rcf_activation_01 (IMAGE) and rcf_checkin_certificate_0812 without explicit HEADER metadata
+        BotsenseTemplateItem omittedMetaCertTpl = BotsenseTemplateItem.builder()
+                .name("rcf_checkin_certificate_0812")
+                .language("en")
+                .status("APPROVED")
+                .build();
+        assertThat(WhatsAppNotificationService.resolveTemplateHeaderType(omittedMetaCertTpl)).isEqualTo("DOCUMENT");
+
         when(botsenseApiClient.listTemplates()).thenReturn(List.of(
                 BotsenseTemplateItem.builder()
                         .name("rcf_activation_01")
                         .language("en")
                         .status("APPROVED")
                         .headerType("IMAGE")
-                        .build()
+                        .build(),
+                omittedMetaCertTpl
         ));
         com.app.eventmanagmentsystem.payload.whatsapp.UpdateWhatsAppSettingsRequest updateReq =
                 com.app.eventmanagmentsystem.payload.whatsapp.UpdateWhatsAppSettingsRequest.builder()
@@ -605,7 +613,7 @@ public class CertificateGenerationAndDeliveryIntegrationTest {
                         .passActivationTemplateLanguage("en")
                         .eventReminderTemplateName("reminder_rcf")
                         .eventReminderTemplateLanguage("en")
-                        .certificateTemplateName("rcf_certificate_01")
+                        .certificateTemplateName("rcf_checkin_certificate_0812")
                         .certificateTemplateLanguage("en")
                         .certificateDelayMinutes(15)
                         .reminderLeadHours(24)
@@ -613,6 +621,7 @@ public class CertificateGenerationAndDeliveryIntegrationTest {
 
         var updatedSettings = settingsService.updateSettings(updateReq, "cert_admin@eventpass.test");
         assertThat(updatedSettings.getCertificateDelayMinutes()).isEqualTo(15);
+        assertThat(updatedSettings.getCertificateTemplateName()).isEqualTo("rcf_checkin_certificate_0812");
         assertThat(updatedSettings.isCertificateNotificationEnabled()).isTrue();
 
         // Explicit selection of a non-DOCUMENT template in live catalog must still be rejected
@@ -621,7 +630,7 @@ public class CertificateGenerationAndDeliveryIntegrationTest {
                         () -> settingsService.updateSettings(updateReq, "cert_admin@eventpass.test"))
                 .isInstanceOf(com.app.eventmanagmentsystem.exceptions.InvalidRequestException.class)
                 .hasMessageContaining("DOCUMENT");
-        updateReq.setCertificateTemplateName("rcf_certificate_01");
+        updateReq.setCertificateTemplateName("rcf_checkin_certificate_0812");
 
         authenticateAs(gatekeeperDetails);
         CheckInRequest ci15 = new CheckInRequest();

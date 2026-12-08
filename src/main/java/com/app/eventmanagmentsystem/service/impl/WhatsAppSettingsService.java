@@ -68,6 +68,14 @@ public class WhatsAppSettingsService {
             settings = settingsRepository.save(settings);
             log.info("Auto-migrated pass activation template from legacy 'rcf_activation_pass' to 'rcf_activation_01'");
         }
+        if (settings.getCertificateTemplateName() == null
+                || settings.getCertificateTemplateName().isBlank()
+                || "rcf_certificate_01".equalsIgnoreCase(settings.getCertificateTemplateName().trim())) {
+            settings.setCertificateTemplateName(defaultCertTemplateName());
+            settings.setUpdatedAt(Instant.now());
+            settings = settingsRepository.save(settings);
+            log.info("Auto-migrated certificate template to '{}'", settings.getCertificateTemplateName());
+        }
 
         return settings;
     }
@@ -127,7 +135,7 @@ public class WhatsAppSettingsService {
         return (botsenseProperties.getCertificateTemplateName() != null
                 && !botsenseProperties.getCertificateTemplateName().isBlank())
                 ? botsenseProperties.getCertificateTemplateName().trim()
-                : "rcf_certificate_01";
+                : "rcf_checkin_certificate_0812";
     }
 
     private String defaultCertTemplateLanguage() {

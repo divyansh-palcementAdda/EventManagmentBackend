@@ -152,10 +152,25 @@ public class BotsenseApiClient {
         }
 
         if (rawHeaderType == null) {
-            if (firstNonNull(map, "header_handle", "headerHandle", "header_url", "headerUrl", "media_url", "mediaUrl") != null) {
-                rawHeaderType = "IMAGE";
-            } else if (map.get("example") instanceof Map<?, ?> topExample && topExample.get("header_handle") != null) {
-                rawHeaderType = "IMAGE";
+            if (rawTemplateType != null) {
+                String tt = rawTemplateType.toString().trim().toUpperCase();
+                if ("DOCUMENT".equals(tt) || "VIDEO".equals(tt) || "IMAGE".equals(tt)) {
+                    rawHeaderType = tt;
+                }
+            }
+            if (rawHeaderType == null) {
+                String tplNameLower = map.get("name") != null ? map.get("name").toString().toLowerCase() : "";
+                Object mediaUrl = firstNonNull(map, "header_handle", "headerHandle", "header_url", "headerUrl", "media_url", "mediaUrl");
+                if (mediaUrl != null) {
+                    String s = mediaUrl.toString().toLowerCase();
+                    if (s.endsWith(".pdf") || tplNameLower.contains("certificate")) {
+                        rawHeaderType = "DOCUMENT";
+                    } else {
+                        rawHeaderType = "IMAGE";
+                    }
+                } else if (map.get("example") instanceof Map<?, ?> topExample && topExample.get("header_handle") != null) {
+                    rawHeaderType = tplNameLower.contains("certificate") ? "DOCUMENT" : "IMAGE";
+                }
             }
         }
 
