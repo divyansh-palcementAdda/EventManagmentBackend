@@ -856,7 +856,7 @@ public class PassImageService {
         }
     }
 
-    private BufferedImage generateQrCodeImage(String text, int width, int height) {
+    public BufferedImage generateQrCodeImage(String text, int width, int height) {
         try {
             QRCodeWriter qrCodeWriter = new QRCodeWriter();
             Map<EncodeHintType, Object> hints = new EnumMap<>(EncodeHintType.class);

@@ -159,7 +159,8 @@ public class BotsenseApiClient {
                 }
             }
             if (rawHeaderType == null) {
-                Object mediaUrl = firstNonNull(map, "header_handle", "headerHandle", "header_url", "headerUrl", "media_url", "mediaUrl");
+                Object mediaUrl = firstNonNull(map, "header_handle", "headerHandle", "header_url", "headerUrl",
+                        "media_url", "mediaUrl", "header_image", "headerImage", "header_media", "headerMedia");
                 if (mediaUrl != null) {
                     String s = mediaUrl.toString().toLowerCase();
                     rawHeaderType = s.endsWith(".pdf") ? "DOCUMENT" : "IMAGE";
@@ -495,16 +496,32 @@ public class BotsenseApiClient {
         }
     }
 
+    public record ProviderMessageInspection(
+            boolean apiConfigured,
+            Integer httpStatus,
+            String providerStatus,
+            String failureCode,
+            String failureReason,
+            Map<String, Object> rawBody,
+            String lookupError
+    ) {}
+
     /**
      * GET /v1/messages/{messageId}
-     * Checks status of an individual WhatsApp message if provider supports it.
+     * Inspects live delivery status and failure reason of an outbound Botsense message without resending.
      */
-    public Optional<Map<String, Object>> checkMessageStatus(String providerMessageId) {
-        if (!isConfigured() || providerMessageId == null || providerMessageId.isBlank()) {
-            return Optional.empty();
+    public ProviderMessageInspection inspectMessageStatus(String providerMessageId) {
+        if (!isConfigured()) {
+            return new ProviderMessageInspection(false, null, null, null, null, null,
+                    "Botsense API credentials are not configured on this server.");
+        }
+        if (providerMessageId == null || providerMessageId.isBlank()) {
+            return new ProviderMessageInspection(true, null, null, null, null, null,
+                    "Provider message ID is required.");
         }
 
-        String url = properties.getBaseUrl() + "/messages/" + providerMessageId;
+        String trimmedId = providerMessageId.trim();
+        String url = properties.getBaseUrl() + "/messages/" + trimmedId;
         HttpHeaders headers = createHeaders();
         HttpEntity<?> entity = new HttpEntity<>(headers);
 
@@ -515,11 +532,142 @@ public class BotsenseApiClient {
                     entity,
                     new ParameterizedTypeReference<>() {}
             );
-            return Optional.ofNullable(response.getBody());
+            Map<String, Object> body = response.getBody();
+            String status = extractProviderStatus(body);
+            String[] err = extractProviderFailure(body);
+            return new ProviderMessageInspection(
+                    true,
+                    response.getStatusCode().value(),
+                    status,
+                    err[0],
+                    err[1],
+                    body,
+                    null
+            );
+        } catch (HttpStatusCodeException e) {
+            String respBodyStr = e.getResponseBodyAsString();
+            Map<String, Object> parsedBody = null;
+            if (respBodyStr != null && !respBodyStr.isBlank()) {
+                try {
+                    parsedBody = objectMapper.readValue(respBodyStr, new com.fasterxml.jackson.core.type.TypeReference<>() {});
+                } catch (Exception ignored) {}
+            }
+            String status = extractProviderStatus(parsedBody);
+            String[] err = extractProviderFailure(parsedBody);
+            log.warn("Botsense inspectMessageStatus HTTP {} for {}: {}", e.getStatusCode().value(), trimmedId, respBodyStr);
+            return new ProviderMessageInspection(
+                    true,
+                    e.getStatusCode().value(),
+                    status,
+                    err[0],
+                    err[1],
+                    parsedBody,
+                    respBodyStr != null && !respBodyStr.isBlank() ? respBodyStr : e.getMessage()
+            );
         } catch (Exception e) {
-            log.debug("Botsense checkMessageStatus error for {}: {}", providerMessageId, e.getMessage());
-            return Optional.empty();
+            log.warn("Botsense inspectMessageStatus error for {}: {}", trimmedId, e.getMessage());
+            return new ProviderMessageInspection(true, null, null, null, null, null, e.getMessage());
         }
+    }
+
+    /**
+     * GET /v1/messages/{messageId}
+     * Checks status of an individual WhatsApp message if provider supports it.
+     */
+    public Optional<Map<String, Object>> checkMessageStatus(String providerMessageId) {
+        ProviderMessageInspection inspection = inspectMessageStatus(providerMessageId);
+        return inspection.lookupError() == null ? Optional.ofNullable(inspection.rawBody()) : Optional.empty();
+    }
+
+    private String extractProviderStatus(Map<String, Object> body) {
+        if (body == null || body.isEmpty()) return null;
+        for (String key : List.of("status", "delivery_status", "deliveryStatus", "message_status", "messageStatus", "state")) {
+            Object v = body.get(key);
+            if (v != null && !v.toString().isBlank()) {
+                return v.toString().trim().toUpperCase();
+            }
+        }
+        Object dataObj = body.get("data");
+        if (dataObj instanceof Map<?, ?> dataMap) {
+            for (String key : List.of("status", "delivery_status", "deliveryStatus", "message_status", "messageStatus", "state")) {
+                Object v = dataMap.get(key);
+                if (v != null && !v.toString().isBlank()) {
+                    return v.toString().trim().toUpperCase();
+                }
+            }
+        }
+        Object msgsObj = body.get("messages");
+        if (msgsObj instanceof List<?> list && !list.isEmpty() && list.get(0) instanceof Map<?, ?> first) {
+            for (String key : List.of("status", "message_status", "delivery_status")) {
+                Object v = first.get(key);
+                if (v != null && !v.toString().isBlank()) {
+                    return v.toString().trim().toUpperCase();
+                }
+            }
+        }
+        return null;
+    }
+
+    private String[] extractProviderFailure(Map<String, Object> body) {
+        if (body == null || body.isEmpty()) return new String[]{null, null};
+        String code = null;
+        String reason = null;
+
+        Object errObj = body.get("error");
+        if (errObj instanceof Map<?, ?> errMap) {
+            Object c = errMap.get("code");
+            if (c != null) code = c.toString().trim();
+            Object m = errMap.get("message") != null ? errMap.get("message") : errMap.get("title");
+            if (m != null) reason = m.toString().trim();
+            Object ed = errMap.get("error_data");
+            if (ed instanceof Map<?, ?> edMap && edMap.get("details") != null) {
+                String details = edMap.get("details").toString().trim();
+                reason = reason != null ? reason + " | " + details : details;
+            }
+        } else if (errObj != null && !errObj.toString().isBlank()) {
+            reason = errObj.toString().trim();
+        }
+
+        if (reason == null && body.get("errors") instanceof List<?> errList && !errList.isEmpty()
+                && errList.get(0) instanceof Map<?, ?> firstErr) {
+            Object c = firstErr.get("code");
+            if (c != null) code = c.toString().trim();
+            Object title = firstErr.get("title");
+            Object msg = firstErr.get("message");
+            Object ed = firstErr.get("error_data");
+            StringBuilder sb = new StringBuilder();
+            if (title != null) sb.append(title);
+            if (msg != null && !msg.toString().equals(String.valueOf(title))) {
+                if (!sb.isEmpty()) sb.append(": ");
+                sb.append(msg);
+            }
+            if (ed instanceof Map<?, ?> edMap && edMap.get("details") != null) {
+                if (!sb.isEmpty()) sb.append(" | ");
+                sb.append(edMap.get("details"));
+            }
+            if (!sb.isEmpty()) reason = sb.toString();
+        }
+
+        for (String key : List.of("failure_reason", "failureReason", "error_message", "errorMessage", "reason")) {
+            if (reason == null && body.get(key) != null && !body.get(key).toString().isBlank()) {
+                reason = body.get(key).toString().trim();
+            }
+        }
+        if (code == null && body.get("error_code") != null) {
+            code = body.get("error_code").toString().trim();
+        }
+
+        Object dataObj = body.get("data");
+        if ((code == null || reason == null) && dataObj instanceof Map<?, ?> dataMap) {
+            Map<String, Object> nested = new LinkedHashMap<>();
+            dataMap.forEach((k, v) -> {
+                if (k != null) nested.put(k.toString(), v);
+            });
+            String[] nestedErr = extractProviderFailure(nested);
+            if (code == null) code = nestedErr[0];
+            if (reason == null) reason = nestedErr[1];
+        }
+        return new String[]{code, reason};
     }
 
     /**

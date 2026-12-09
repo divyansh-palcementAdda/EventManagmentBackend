@@ -104,6 +104,8 @@ public class SecurityConfig {
                     "/api/v1/passes/*/whatsapp-certificate-image",
                     "/api/v1/whatsapp/otp/**",
                     "/api/v1/whatsapp/webhook/**",
+                    "/api/v1/whatsapp/campaigns/media/**",
+                    "/api/v1/whatsapp/campaigns/templates/preview-artwork/**",
                     "/actuator/health",
                     "/v3/api-docs/**",
                     "/swagger-ui/**",

@@ -426,11 +426,8 @@ public class CertificateDeliveryProcessor {
     }
 
     private String buildPublicCertificateImageUrl(UUID passId) {
-        String baseUrl = botsenseProperties.getMediaPublicBaseUrl();
-        if (baseUrl == null || baseUrl.isBlank()) {
-            baseUrl = "https://event.areyoureporting.com";
-        }
-        baseUrl = WhatsAppNotificationService.sanitizePublicBaseUrl(baseUrl);
+        String baseUrl = WhatsAppNotificationService.resolveCanonicalMediaBaseUrl(
+                botsenseProperties.getMediaPublicBaseUrl());
         return baseUrl + "/api/v1/passes/" + passId + "/whatsapp-certificate-image";
     }
 

@@ -16,6 +16,13 @@ public class BotsenseMessageResponse {
 
     private String object;
 
+    private String id;
+
+    @JsonProperty("message_id")
+    private String messageId;
+
+    private java.util.Map<String, Object> data;
+
     private List<MessageRef> messages;
 
     private ErrorDetails error;
@@ -78,7 +85,8 @@ public class BotsenseMessageResponse {
             String details = null;
             if (errorData != null && errorData.get("details") != null) {
                 String d = errorData.get("details").toString().trim();
-                if (!d.isEmpty()) details = d;
+                if (!d.isEmpty())
+                    details = d;
             }
             if (details == null && errorUserMsg != null && !errorUserMsg.isBlank()) {
                 details = errorUserMsg.trim();
@@ -91,8 +99,22 @@ public class BotsenseMessageResponse {
     }
 
     public String resolveMessageId() {
-        if (messages != null && !messages.isEmpty()) {
+        if (messages != null && !messages.isEmpty() && messages.get(0).getId() != null) {
             return messages.get(0).getId();
+        }
+        if (id != null && !id.isBlank()) {
+            return id;
+        }
+        if (messageId != null && !messageId.isBlank()) {
+            return messageId;
+        }
+        if (data != null) {
+            for (String key : List.of("id", "message_id", "messageId", "wamid")) {
+                Object v = data.get(key);
+                if (v != null && !v.toString().isBlank()) {
+                    return v.toString();
+                }
+            }
         }
         return null;
     }

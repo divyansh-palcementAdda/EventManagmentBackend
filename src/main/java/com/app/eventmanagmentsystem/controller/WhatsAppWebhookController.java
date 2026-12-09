@@ -1,8 +1,11 @@
 package com.app.eventmanagmentsystem.controller;
 
+import com.app.eventmanagmentsystem.model.WhatsAppCampaignDelivery;
 import com.app.eventmanagmentsystem.model.WhatsAppMessageLog;
 import com.app.eventmanagmentsystem.model.WhatsAppOutbox;
+import com.app.eventmanagmentsystem.model.enums.WhatsAppCampaignDeliveryStatus;
 import com.app.eventmanagmentsystem.model.enums.WhatsAppOutboxStatus;
+import com.app.eventmanagmentsystem.repository.WhatsAppCampaignDeliveryRepository;
 import com.app.eventmanagmentsystem.repository.WhatsAppMessageLogRepository;
 import com.app.eventmanagmentsystem.repository.WhatsAppOutboxRepository;
 import io.swagger.v3.oas.annotations.Operation;
@@ -26,6 +29,7 @@ public class WhatsAppWebhookController {
 
     private final WhatsAppOutboxRepository outboxRepository;
     private final WhatsAppMessageLogRepository logRepository;
+    private final WhatsAppCampaignDeliveryRepository campaignDeliveryRepository;
 
     @Operation(summary = "Verify webhook subscription", description = "Meta/Botsense webhook verification handshake")
     @GetMapping
@@ -79,15 +83,44 @@ public class WhatsAppWebhookController {
                     String messageId = (String) statusItem.get("id");
                     String status = String.valueOf(statusItem.get("status")).toLowerCase();
                     String recipientId = (String) statusItem.get("recipient_id");
+                    String[] errDetails = extractWebhookError(statusItem);
 
-                    log.info("Processing webhook status: id={}, status={}, recipient={}", messageId, status, recipientId);
-                    updateOutboxAndLog(messageId, status, recipientId);
+                    log.info("Processing webhook status: id={}, status={}, recipient={}, errCode={}",
+                            messageId, status, recipientId, errDetails[0]);
+                    updateOutboxAndLog(messageId, status, recipientId, errDetails[0], errDetails[1]);
                 }
             }
         }
     }
 
-    private void updateOutboxAndLog(String messageId, String status, String recipientId) {
+    @SuppressWarnings("unchecked")
+    private String[] extractWebhookError(Map<String, Object> statusItem) {
+        if (statusItem == null) return new String[]{null, null};
+        Object errsObj = statusItem.get("errors");
+        if (errsObj instanceof List<?> errs && !errs.isEmpty() && errs.get(0) instanceof Map<?, ?> first) {
+            String code = first.get("code") != null ? first.get("code").toString().trim() : null;
+            String title = first.get("title") != null ? first.get("title").toString().trim() : null;
+            String msg = first.get("message") != null ? first.get("message").toString().trim() : null;
+            String details = null;
+            if (first.get("error_data") instanceof Map<?, ?> ed && ed.get("details") != null) {
+                details = ed.get("details").toString().trim();
+            }
+            StringBuilder sb = new StringBuilder();
+            if (title != null && !title.isBlank()) sb.append(title);
+            if (msg != null && !msg.isBlank() && !msg.equals(title)) {
+                if (!sb.isEmpty()) sb.append(": ");
+                sb.append(msg);
+            }
+            if (details != null && !details.isBlank()) {
+                if (!sb.isEmpty()) sb.append(" | ");
+                sb.append(details);
+            }
+            return new String[]{code, !sb.isEmpty() ? sb.toString() : null};
+        }
+        return new String[]{null, null};
+    }
+
+    private void updateOutboxAndLog(String messageId, String status, String recipientId, String errorCode, String errorMessage) {
         if (messageId == null || messageId.isBlank()) return;
 
         Optional<WhatsAppOutbox> outboxOpt = outboxRepository.findByProviderMessageId(messageId);
@@ -101,6 +134,8 @@ public class WhatsAppWebhookController {
             } else if ("failed".equals(status)) {
                 outbox.setStatus(WhatsAppOutboxStatus.FAILED);
                 outbox.setReconciliationStatus("FAILED_CONFIRMED");
+                if (errorCode != null) outbox.setLastErrorCategory(errorCode);
+                if (errorMessage != null) outbox.setLastError(errorMessage);
                 outbox.setUpdatedAt(Instant.now());
                 outboxRepository.save(outbox);
             }
@@ -115,8 +150,31 @@ public class WhatsAppWebhookController {
                 logRepository.save(msgLog);
             } else if ("failed".equals(status)) {
                 msgLog.setStatus("FAILED");
+                if (errorCode != null) msgLog.setErrorCode(errorCode);
+                if (errorMessage != null) msgLog.setErrorMessage(errorMessage);
                 msgLog.setFailedAt(Instant.now());
                 logRepository.save(msgLog);
+            }
+        }
+
+        Optional<WhatsAppCampaignDelivery> deliveryOpt = campaignDeliveryRepository.findByProviderMessageId(messageId);
+        if (deliveryOpt.isPresent()) {
+            WhatsAppCampaignDelivery delivery = deliveryOpt.get();
+            Instant now = Instant.now();
+            if ("delivered".equals(status) || "read".equals(status)) {
+                delivery.setStatus(WhatsAppCampaignDeliveryStatus.DELIVERED);
+                delivery.setDeliveredAt(now);
+                delivery.setCompletedAt(now);
+                delivery.setReconciliationStatus("DELIVERED");
+                delivery.setUpdatedAt(now);
+                campaignDeliveryRepository.save(delivery);
+            } else if ("failed".equals(status)) {
+                delivery.setStatus(WhatsAppCampaignDeliveryStatus.FAILED_PERMANENTLY);
+                delivery.setReconciliationStatus("FAILED_CONFIRMED");
+                if (errorCode != null) delivery.setErrorCode(errorCode);
+                if (errorMessage != null) delivery.setErrorMessage(errorMessage);
+                delivery.setUpdatedAt(now);
+                campaignDeliveryRepository.save(delivery);
             }
         }
     }

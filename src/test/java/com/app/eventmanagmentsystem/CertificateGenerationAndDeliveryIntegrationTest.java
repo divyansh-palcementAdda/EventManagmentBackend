@@ -728,7 +728,7 @@ public class CertificateGenerationAndDeliveryIntegrationTest {
         assertThat(headerParam.getDocument()).isNull();
         assertThat(headerParam.getImage().getId()).isNull();
         assertThat(headerParam.getImage().getLink())
-                .isEqualTo("https://event.areyoureporting.com/api/v1/passes/" + checkedInPass.getId() + "/whatsapp-certificate-image");
+                .isEqualTo("https://events.renaissance.ac.in/api/v1/passes/" + checkedInPass.getId() + "/whatsapp-certificate-image");
 
         CertificateDeliveryJob completed = certificateRepository.findById(job.getId()).orElseThrow();
         assertThat(completed.getWhatsappStatus()).isEqualTo(ChannelDeliveryStatus.SENT);

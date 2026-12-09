@@ -299,7 +299,7 @@ public class WhatsAppOutboxProcessor {
                 .build();
         messageLogRepository.save(logEntry);
 
-        log.info("Successfully delivered WhatsApp {} message (outboxId={}) to {}",
+        log.info("Botsense API accepted WhatsApp {} message (outboxId={}, awaiting delivery receipt) to {}",
                 item.getNotificationType(), item.getId(), BotsenseApiClient.maskPhone(item.getRecipientMobile()));
     }
 
@@ -530,11 +530,8 @@ public class WhatsAppOutboxProcessor {
                 publicLink = (String) payload.get("imageUrl");
             }
             if (publicLink == null || publicLink.isBlank() || publicLink.endsWith("/pass-image")) {
-                String baseUrl = botsenseProperties.getMediaPublicBaseUrl();
-                if (baseUrl == null || baseUrl.isBlank()) {
-                    baseUrl = "https://event.areyoureporting.com";
-                }
-                baseUrl = WhatsAppNotificationService.sanitizePublicBaseUrl(baseUrl);
+                String baseUrl = WhatsAppNotificationService.resolveCanonicalMediaBaseUrl(
+                        botsenseProperties.getMediaPublicBaseUrl());
                 publicLink = baseUrl + "/api/v1/passes/" + passUuid + "/whatsapp-pass-image";
             }
 

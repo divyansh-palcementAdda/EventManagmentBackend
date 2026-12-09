@@ -643,13 +643,19 @@ public class WhatsAppNotificationService {
         if ("UNKNOWN".equals(resolved) && tpl.getHeader() != null && !tpl.getHeader().isBlank()) {
             resolved = "TEXT";
         }
-        // Known RCF pass & certificate image utility templates where Botsense /templates may omit HEADER metadata
-        if (("NONE".equals(resolved) || "UNKNOWN".equals(resolved))
-                && tpl.getName() != null
-                && ("rcf_activation_01".equalsIgnoreCase(tpl.getName().trim())
-                    || "rcf_activation_pass".equalsIgnoreCase(tpl.getName().trim())
-                    || "rcf_checkin_certificate_0812".equalsIgnoreCase(tpl.getName().trim()))) {
-            return "IMAGE";
+        // Known RCF pass, certificate, reminder & itinerary image utility templates where Botsense /templates may omit HEADER metadata
+        if (("NONE".equals(resolved) || "UNKNOWN".equals(resolved)) && tpl.getName() != null) {
+            String n = tpl.getName().trim().toLowerCase();
+            if ("rcf_activation_01".equals(n)
+                    || "rcf_activation_pass".equals(n)
+                    || "rcf_checkin_certificate_0812".equals(n)
+                    || "rcf_reminder_today".equals(n)
+                    || "rcf_reminder_today_v2".equals(n)
+                    || "iternary_template_rcf_final_last".equals(n)
+                    || "rcf_reminder_3pmgatemessage_01".equals(n)
+                    || "rcf_reminder_3pmgatemessage_02".equals(n)) {
+                return "IMAGE";
+            }
         }
         return resolved;
     }
@@ -777,19 +783,30 @@ public class WhatsAppNotificationService {
         return eligibilityDate;
     }
 
+    public static final String CANONICAL_PUBLIC_BASE_URL = "https://events.renaissance.ac.in";
+
+    public static String resolveCanonicalMediaBaseUrl(String configuredBaseUrl) {
+        if (configuredBaseUrl == null || configuredBaseUrl.isBlank()) {
+            return CANONICAL_PUBLIC_BASE_URL;
+        }
+        String sanitized = sanitizePublicBaseUrl(configuredBaseUrl);
+        if (sanitized.equalsIgnoreCase("https://event.areyoureporting.com")
+                || sanitized.equalsIgnoreCase("http://event.areyoureporting.com")) {
+            return CANONICAL_PUBLIC_BASE_URL;
+        }
+        return sanitized;
+    }
+
     private String resolveMediaBaseUrl(String requestPublicBaseUrl) {
         String configured = botsenseProperties.getMediaPublicBaseUrl();
         if (requestPublicBaseUrl != null && !requestPublicBaseUrl.isBlank()
                 && !requestPublicBaseUrl.contains("localhost")
                 && !requestPublicBaseUrl.contains("127.0.0.1")) {
-            if (configured == null || configured.isBlank() || configured.contains("event.areyoureporting.com")) {
-                return sanitizePublicBaseUrl(requestPublicBaseUrl);
+            if (configured == null || configured.isBlank()) {
+                return resolveCanonicalMediaBaseUrl(requestPublicBaseUrl);
             }
         }
-        String baseUrl = (configured != null && !configured.isBlank())
-                ? configured
-                : "https://event.areyoureporting.com";
-        return sanitizePublicBaseUrl(baseUrl);
+        return resolveCanonicalMediaBaseUrl(configured);
     }
 
     public static String sanitizePublicBaseUrl(String rawUrl) {

@@ -50,9 +50,9 @@ public class BotsenseProperties {
 
     /**
      * Public base URL for media assets accessible by Botsense / WhatsApp
-     * Default: https://event.areyoureporting.com
+     * Canonical default: https://events.renaissance.ac.in
      */
-    private String mediaPublicBaseUrl = "https://event.areyoureporting.com";
+    private String mediaPublicBaseUrl = "https://events.renaissance.ac.in";
 
     /**
      * Optional explicit environment/property override for pass activation template name.
