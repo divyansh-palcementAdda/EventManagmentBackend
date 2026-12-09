@@ -27,6 +27,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
 import org.springframework.mail.MailSendException;
@@ -36,7 +37,13 @@ import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.TestPropertySource;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.transaction.support.TransactionTemplate;
+
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
@@ -54,6 +61,7 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 @SpringBootTest
+@AutoConfigureMockMvc
 @ActiveProfiles("test")
 @DirtiesContext
 @TestPropertySource(properties = {
@@ -106,6 +114,9 @@ public class CertificateGenerationAndDeliveryIntegrationTest {
 
     @Autowired
     private TransactionTemplate transactionTemplate;
+
+    @Autowired
+    private MockMvc mockMvc;
 
     @Autowired
     private WhatsAppNotificationSettingsRepository settingsRepository;
@@ -247,15 +258,19 @@ public class CertificateGenerationAndDeliveryIntegrationTest {
         return pass;
     }
 
-    private BotsenseTemplateItem approvedDocumentTemplate(String name) {
+    private BotsenseTemplateItem approvedImageTemplate(String name) {
+        return approvedImageTemplate(name, "en");
+    }
+
+    private BotsenseTemplateItem approvedImageTemplate(String name, String language) {
         return BotsenseTemplateItem.builder()
                 .name(name)
-                .language("en")
+                .language(language)
                 .category("UTILITY")
                 .status("APPROVED")
-                .headerType("DOCUMENT")
+                .headerType("IMAGE")
                 .components(List.of(
-                        Map.of("type", "HEADER", "format", "DOCUMENT"),
+                        Map.of("type", "HEADER", "format", "IMAGE"),
                         Map.of("type", "BODY", "text", "Hello {{1}}, Pass {{2}} on {{3}}")
                 ))
                 .build();
@@ -401,7 +416,7 @@ public class CertificateGenerationAndDeliveryIntegrationTest {
     }
 
     @Test
-    @DisplayName("3. Dual-channel delivery sends PDF email attachment and Botsense DOCUMENT template once due, keeping channels independent")
+    @DisplayName("3. Dual-channel delivery sends PDF email attachment and Botsense IMAGE certificate template once due, keeping channels independent")
     void testIndependentEmailAndWhatsAppDelivery() throws Exception {
         Event event = createEventWithDays(1);
         PassResponse pass = createAndActivatePass(event, "Kabir Mehta", "kabir@rcf.test", "9811100002");
@@ -440,43 +455,45 @@ public class CertificateGenerationAndDeliveryIntegrationTest {
         assertThat(afterEmailOnly.getWhatsappStatus()).isEqualTo(ChannelDeliveryStatus.PENDING);
         assertThat(afterEmailOnly.getOverallStatus()).isEqualTo(CertificateDeliveryStatus.PARTIALLY_SENT);
 
-        // Now enable WhatsApp certificate toggle + approved DOCUMENT template
-        enableCertificateWhatsApp("rcf_certificate_01");
-        when(botsenseApiClient.listTemplates()).thenReturn(List.of(approvedDocumentTemplate("rcf_certificate_01")));
-        when(botsenseApiClient.uploadMedia(any(), eq("certificate.pdf"), eq("application/pdf")))
-                .thenReturn("media-doc-999");
+        // Now enable WhatsApp certificate toggle + approved IMAGE template
+        enableCertificateWhatsApp("rcf_checkin_certificate_0812");
+        when(botsenseApiClient.listTemplates()).thenReturn(List.of(approvedImageTemplate("rcf_checkin_certificate_0812")));
+        when(botsenseApiClient.uploadMedia(any(), eq("certificate.png"), eq("image/png")))
+                .thenReturn("999001");
 
-        when(botsenseApiClient.sendTemplateMessage(anyString(), eq("rcf_certificate_01"), eq("en"), anyList()))
+        when(botsenseApiClient.sendTemplateMessage(anyString(), eq("rcf_checkin_certificate_0812"), eq("en"), anyList()))
                 .thenReturn(successMessage("wamid.cert.777"));
 
         // Next poll sends ONLY WhatsApp without duplicating Email
         certificateProcessor.processDueCertificates();
 
         verify(mailSender, times(1)).send(any(MimeMessage.class)); // Still 1!
-        verify(botsenseApiClient, times(1)).uploadMedia(any(), eq("certificate.pdf"), eq("application/pdf"));
+        verify(botsenseApiClient, times(1)).uploadMedia(any(), eq("certificate.png"), eq("image/png"));
 
         @SuppressWarnings("unchecked")
         ArgumentCaptor<List<BotsenseMessageRequest.Component>> compCaptor = ArgumentCaptor.forClass(List.class);
         verify(botsenseApiClient, times(1)).sendTemplateMessage(
-                eq("+919811100002"), eq("rcf_certificate_01"), eq("en"), compCaptor.capture());
+                eq("+919811100002"), eq("rcf_checkin_certificate_0812"), eq("en"), compCaptor.capture());
 
         List<BotsenseMessageRequest.Component> sentComps = compCaptor.getValue();
         assertThat(sentComps.get(0).getType()).isEqualTo("header");
-        assertThat(sentComps.get(0).getParameters().get(0).getDocument().getId()).isEqualTo("media-doc-999");
-        assertThat(sentComps.get(0).getParameters().get(0).getDocument().getFilename()).isEqualTo("certificate.pdf");
+        assertThat(sentComps.get(0).getParameters().get(0).getType()).isEqualTo("image");
+        assertThat(sentComps.get(0).getParameters().get(0).getDocument()).isNull();
+        assertThat(sentComps.get(0).getParameters().get(0).getImage().getId()).isEqualTo(999001L);
+        assertThat(sentComps.get(0).getParameters().get(0).getImage().getLink()).isNull();
         assertThat(sentComps.get(1).getType()).isEqualTo("body");
         assertThat(sentComps.get(1).getParameters()).hasSize(3);
 
         CertificateDeliveryJob completed = certificateRepository.findById(job.getId()).orElseThrow();
         assertThat(completed.getOverallStatus()).isEqualTo(CertificateDeliveryStatus.COMPLETED);
         assertThat(completed.getWhatsappStatus()).isEqualTo(ChannelDeliveryStatus.SENT);
-        assertThat(completed.getWhatsappMediaId()).isEqualTo("media-doc-999");
+        assertThat(completed.getWhatsappMediaId()).isEqualTo("999001");
         assertThat(completed.getWhatsappProviderMessageId()).isEqualTo("wamid.cert.777");
         assertThat(whatsAppLogRepository.findAll()).anyMatch(l -> l.getNotificationType() == WhatsAppNotificationType.CERTIFICATE);
     }
 
     @Test
-    @DisplayName("4. Rejects sending PDF to IMAGE template, marks timeout as UNKNOWN without auto-resend, and recovers expired lease")
+    @DisplayName("4. Rejects sending PNG image to DOCUMENT template, marks timeout as UNKNOWN without auto-resend, and recovers expired lease")
     void testTemplateSafetyTimeoutUnknownAndAdminResend() {
         Event event = createEventWithDays(1);
         PassResponse pass = createAndActivatePass(event, "Meera Nair", "meera@rcf.test", "9811100003");
@@ -491,17 +508,17 @@ public class CertificateGenerationAndDeliveryIntegrationTest {
         job.setScheduledAt(Instant.now().minusSeconds(60));
         certificateRepository.saveAndFlush(job);
 
-        enableCertificateWhatsApp("rcf_activation_01");
+        enableCertificateWhatsApp("rcf_doc_cert_01");
 
-        // Incompatible IMAGE header template MUST NOT receive PDF document upload/send
-        BotsenseTemplateItem imageTpl = BotsenseTemplateItem.builder()
-                .name("rcf_activation_01")
+        // Incompatible DOCUMENT header template MUST NOT receive WhatsApp image upload/send
+        BotsenseTemplateItem docTpl = BotsenseTemplateItem.builder()
+                .name("rcf_doc_cert_01")
                 .language("en")
                 .status("APPROVED")
-                .headerType("IMAGE")
-                .components(List.of(Map.of("type", "HEADER", "format", "IMAGE")))
+                .headerType("DOCUMENT")
+                .components(List.of(Map.of("type", "HEADER", "format", "DOCUMENT")))
                 .build();
-        when(botsenseApiClient.listTemplates()).thenReturn(List.of(imageTpl));
+        when(botsenseApiClient.listTemplates()).thenReturn(List.of(docTpl));
 
         certificateProcessor.processDueCertificates();
         verify(botsenseApiClient, never()).uploadMedia(any(), any(), any());
@@ -510,13 +527,13 @@ public class CertificateGenerationAndDeliveryIntegrationTest {
         CertificateDeliveryJob afterConfigErr = certificateRepository.findById(job.getId()).orElseThrow();
         assertThat(afterConfigErr.getEmailStatus()).isEqualTo(ChannelDeliveryStatus.SENT);
         assertThat(afterConfigErr.getWhatsappStatus()).isEqualTo(ChannelDeliveryStatus.FAILED);
-        assertThat(afterConfigErr.getWhatsappError()).contains("headerType=IMAGE");
+        assertThat(afterConfigErr.getWhatsappError()).contains("headerType=DOCUMENT");
 
-        // Fix template to APPROVED DOCUMENT + simulate Botsense READ_TIMEOUT
-        enableCertificateWhatsApp("rcf_certificate_01");
-        when(botsenseApiClient.listTemplates()).thenReturn(List.of(approvedDocumentTemplate("rcf_certificate_01")));
-        when(botsenseApiClient.uploadMedia(any(), eq("certificate.pdf"), eq("application/pdf")))
-                .thenReturn("media-timeout-1");
+        // Fix template to APPROVED IMAGE + simulate Botsense READ_TIMEOUT
+        enableCertificateWhatsApp("rcf_checkin_certificate_0812");
+        when(botsenseApiClient.listTemplates()).thenReturn(List.of(approvedImageTemplate("rcf_checkin_certificate_0812")));
+        when(botsenseApiClient.uploadMedia(any(), eq("certificate.png"), eq("image/png")))
+                .thenReturn("888001");
         BotsenseMessageResponse timeoutErr = BotsenseMessageResponse.builder()
                 .error(BotsenseMessageResponse.ErrorDetails.builder()
                         .code("READ_TIMEOUT")
@@ -524,7 +541,7 @@ public class CertificateGenerationAndDeliveryIntegrationTest {
                         .message("Socket read timed out")
                         .build())
                 .build();
-        when(botsenseApiClient.sendTemplateMessage(anyString(), eq("rcf_certificate_01"), eq("en"), anyList()))
+        when(botsenseApiClient.sendTemplateMessage(anyString(), eq("rcf_checkin_certificate_0812"), eq("en"), anyList()))
                 .thenReturn(timeoutErr);
 
         // Admin triggers manual resend -> encounters timeout -> must lock as UNKNOWN
@@ -538,7 +555,7 @@ public class CertificateGenerationAndDeliveryIntegrationTest {
 
         // Polling again MUST NOT auto-resend UNKNOWN
         certificateProcessor.processDueCertificates();
-        verify(botsenseApiClient, times(1)).sendTemplateMessage(anyString(), eq("rcf_certificate_01"), eq("en"), anyList());
+        verify(botsenseApiClient, times(1)).sendTemplateMessage(anyString(), eq("rcf_checkin_certificate_0812"), eq("en"), anyList());
 
         // Email failure isolation test (transient mail exception -> retryable while WhatsApp succeeds)
         PassResponse pass2 = createAndActivatePass(event, "Arjun Bose", "arjun@rcf.test", "9811100004");
@@ -569,7 +586,7 @@ public class CertificateGenerationAndDeliveryIntegrationTest {
         recovered.setNextRetryAt(Instant.now().minusSeconds(10));
         certificateRepository.saveAndFlush(recovered);
 
-        when(botsenseApiClient.sendTemplateMessage(eq("+919811100004"), eq("rcf_certificate_01"), eq("en"), anyList()))
+        when(botsenseApiClient.sendTemplateMessage(eq("+919811100004"), eq("rcf_checkin_certificate_0812"), eq("en"), anyList()))
                 .thenReturn(successMessage("wamid.ok.2"));
 
         certificateProcessor.processDueCertificates();
@@ -586,13 +603,13 @@ public class CertificateGenerationAndDeliveryIntegrationTest {
         PassResponse pass15Min = createAndActivatePass(event, "Dynamic Delay", "delay15@rcf.test", "9811100005");
 
         authenticateAs(superAdminDetails);
-        // Simulate live Botsense catalog containing rcf_activation_01 (IMAGE) and rcf_checkin_certificate_0812 without explicit HEADER metadata
+        // Simulate live Botsense catalog containing rcf_activation_01 (IMAGE), rcf_doc_cert_01 (DOCUMENT), and rcf_checkin_certificate_0812 without explicit HEADER metadata
         BotsenseTemplateItem omittedMetaCertTpl = BotsenseTemplateItem.builder()
                 .name("rcf_checkin_certificate_0812")
                 .language("en")
                 .status("APPROVED")
                 .build();
-        assertThat(WhatsAppNotificationService.resolveTemplateHeaderType(omittedMetaCertTpl)).isEqualTo("DOCUMENT");
+        assertThat(WhatsAppNotificationService.resolveTemplateHeaderType(omittedMetaCertTpl)).isEqualTo("IMAGE");
 
         when(botsenseApiClient.listTemplates()).thenReturn(List.of(
                 BotsenseTemplateItem.builder()
@@ -600,6 +617,12 @@ public class CertificateGenerationAndDeliveryIntegrationTest {
                         .language("en")
                         .status("APPROVED")
                         .headerType("IMAGE")
+                        .build(),
+                BotsenseTemplateItem.builder()
+                        .name("rcf_doc_cert_01")
+                        .language("en")
+                        .status("APPROVED")
+                        .headerType("DOCUMENT")
                         .build(),
                 omittedMetaCertTpl
         ));
@@ -624,12 +647,12 @@ public class CertificateGenerationAndDeliveryIntegrationTest {
         assertThat(updatedSettings.getCertificateTemplateName()).isEqualTo("rcf_checkin_certificate_0812");
         assertThat(updatedSettings.isCertificateNotificationEnabled()).isTrue();
 
-        // Explicit selection of a non-DOCUMENT template in live catalog must still be rejected
-        updateReq.setCertificateTemplateName("rcf_activation_01");
+        // Explicit selection of a non-IMAGE template in live catalog must be rejected
+        updateReq.setCertificateTemplateName("rcf_doc_cert_01");
         org.assertj.core.api.Assertions.assertThatThrownBy(
                         () -> settingsService.updateSettings(updateReq, "cert_admin@eventpass.test"))
                 .isInstanceOf(com.app.eventmanagmentsystem.exceptions.InvalidRequestException.class)
-                .hasMessageContaining("DOCUMENT");
+                .hasMessageContaining("IMAGE");
         updateReq.setCertificateTemplateName("rcf_checkin_certificate_0812");
 
         authenticateAs(gatekeeperDetails);
@@ -665,5 +688,72 @@ public class CertificateGenerationAndDeliveryIntegrationTest {
         updateReq.setCertificateNotificationEnabled(false);
         updateReq.setCertificateDelayMinutes(60);
         settingsService.updateSettings(updateReq, "cert_admin@eventpass.test");
+    }
+
+    @Test
+    @DisplayName("6. Non-numeric media ID falls back to public PNG image link, uses live translation language, and enforces check-in")
+    void testNonNumericMediaIdFallsBackToPublicImageLink() throws Exception {
+        Event event = createEventWithDays(1);
+        PassResponse checkedInPass = createAndActivatePass(event, "Fallback Link Attendee", "fallback@rcf.test", "9811100007");
+        PassResponse uncheckedPass = createAndActivatePass(event, "Unchecked Attendee", "unchecked@rcf.test", "9811100008");
+
+        authenticateAs(gatekeeperDetails);
+        CheckInRequest ciReq = new CheckInRequest();
+        ciReq.setEventId(event.getId());
+        ciReq.setRawToken(checkedInPass.getRawToken());
+        ciReq.setIdempotencyKey("idem-cert-fallback-link");
+        checkInService.confirmCheckInWithConcurrencyRetry(ciReq);
+
+        UUID attendeeId = passRepository.findById(checkedInPass.getId()).orElseThrow().getAttendee().getId();
+        CertificateDeliveryJob job = certificateRepository.findByAttendeeIdAndEventId(attendeeId, event.getId()).orElseThrow();
+        job.setScheduledAt(Instant.now().minusSeconds(10));
+        certificateRepository.saveAndFlush(job);
+
+        enableCertificateWhatsApp("rcf_certificate_01");
+        when(botsenseApiClient.listTemplates()).thenReturn(List.of(approvedImageTemplate("rcf_certificate_01", "en_US")));
+        when(botsenseApiClient.uploadMedia(any(), eq("certificate.png"), eq("image/png")))
+                .thenReturn("ls_med_1845624769979307");
+        when(botsenseApiClient.sendTemplateMessage(anyString(), eq("rcf_certificate_01"), eq("en_US"), anyList()))
+                .thenReturn(successMessage("wamid.cert.link.888"));
+
+        certificateProcessor.processDueCertificates();
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<BotsenseMessageRequest.Component>> compCaptor = ArgumentCaptor.forClass(List.class);
+        verify(botsenseApiClient, times(1)).sendTemplateMessage(
+                eq("+919811100007"), eq("rcf_certificate_01"), eq("en_US"), compCaptor.capture());
+
+        BotsenseMessageRequest.Parameter headerParam = compCaptor.getValue().get(0).getParameters().get(0);
+        assertThat(headerParam.getType()).isEqualTo("image");
+        assertThat(headerParam.getDocument()).isNull();
+        assertThat(headerParam.getImage().getId()).isNull();
+        assertThat(headerParam.getImage().getLink())
+                .isEqualTo("https://event.areyoureporting.com/api/v1/passes/" + checkedInPass.getId() + "/whatsapp-certificate-image");
+
+        CertificateDeliveryJob completed = certificateRepository.findById(job.getId()).orElseThrow();
+        assertThat(completed.getWhatsappStatus()).isEqualTo(ChannelDeliveryStatus.SENT);
+
+        // Public WhatsApp certificate endpoint must serve PNG image without auth for checked-in pass
+        SecurityContextHolder.clearContext();
+        MvcResult pngResult = mockMvc.perform(get("/api/v1/passes/{passId}/whatsapp-certificate-image", checkedInPass.getId()))
+                .andExpect(status().isOk())
+                .andExpect(content().contentType("image/png"))
+                .andReturn();
+        byte[] pngBytes = pngResult.getResponse().getContentAsByteArray();
+        assertThat(pngBytes.length).isGreaterThan(1000);
+        assertThat(pngBytes[0]).isEqualTo((byte) 0x89);
+        assertThat(pngBytes[1]).isEqualTo((byte) 'P');
+        assertThat(pngBytes[2]).isEqualTo((byte) 'N');
+        assertThat(pngBytes[3]).isEqualTo((byte) 'G');
+
+        // Unchecked pass must not expose a certificate publicly
+        mockMvc.perform(get("/api/v1/passes/{passId}/whatsapp-certificate-image", uncheckedPass.getId()))
+                .andExpect(status().isNotFound());
+
+        // Restore toggle state in case tests run out of order
+        settingsRepository.findActiveSettings().ifPresent(s -> {
+            s.setCertificateNotificationEnabled(false);
+            settingsRepository.saveAndFlush(s);
+        });
     }
 }

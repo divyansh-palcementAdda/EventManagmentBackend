@@ -78,7 +78,7 @@ public class BotsenseProperties {
     private String templateConfigVersion = "v2";
 
     /**
-     * Approved WhatsApp DOCUMENT-header template name for participation certificate delivery.
+     * Approved WhatsApp IMAGE-header template name for participation certificate delivery.
      */
     private String certificateTemplateName = "";
 

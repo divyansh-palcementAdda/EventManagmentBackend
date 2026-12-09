@@ -643,18 +643,13 @@ public class WhatsAppNotificationService {
         if ("UNKNOWN".equals(resolved) && tpl.getHeader() != null && !tpl.getHeader().isBlank()) {
             resolved = "TEXT";
         }
-        // Known RCF pass-image utility templates where Botsense /templates may omit HEADER metadata
+        // Known RCF pass & certificate image utility templates where Botsense /templates may omit HEADER metadata
         if (("NONE".equals(resolved) || "UNKNOWN".equals(resolved))
                 && tpl.getName() != null
-                && ("rcf_activation_01".equalsIgnoreCase(tpl.getName())
-                    || "rcf_activation_pass".equalsIgnoreCase(tpl.getName()))) {
+                && ("rcf_activation_01".equalsIgnoreCase(tpl.getName().trim())
+                    || "rcf_activation_pass".equalsIgnoreCase(tpl.getName().trim())
+                    || "rcf_checkin_certificate_0812".equalsIgnoreCase(tpl.getName().trim()))) {
             return "IMAGE";
-        }
-        // Known RCF certificate PDF utility template where Botsense /templates may omit HEADER metadata
-        if (("NONE".equals(resolved) || "UNKNOWN".equals(resolved))
-                && tpl.getName() != null
-                && "rcf_checkin_certificate_0812".equalsIgnoreCase(tpl.getName().trim())) {
-            return "DOCUMENT";
         }
         return resolved;
     }

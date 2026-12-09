@@ -44,6 +44,9 @@ public class PassController {
         private final BulkPassService bulkPassService;
         private final PassValidityService passValidityService;
         private final com.app.eventmanagmentsystem.service.impl.PassImageService passImageService;
+        private final com.app.eventmanagmentsystem.repository.EventPassRepository eventPassRepository;
+        private final com.app.eventmanagmentsystem.repository.CheckInRepository checkInRepository;
+        private final com.app.eventmanagmentsystem.service.impl.CertificateGenerationService certificateGenerationService;
 
         private static final Set<String> ALLOWED_SORT_FIELDS = Set.of(
                         "sequenceNumber", "passNumber", "status", "generatedAt", "activatedAt");
@@ -148,6 +151,35 @@ public class PassController {
                                 .header(HttpHeaders.CONTENT_DISPOSITION, "inline; filename=\"rcf-wa-pass-" + passId + ".png\"")
                                 .header(HttpHeaders.CACHE_CONTROL, "public, max-age=86400")
                                 .body(imageBytes);
+        }
+
+        @Operation(summary = "Get WhatsApp participation certificate image",
+                   description = "Public HTTPS PNG image endpoint fetched by Botsense/WhatsApp for checked-in passes.")
+        @SecurityRequirements
+        @GetMapping(value = "/{passId}/whatsapp-certificate-image", produces = MediaType.IMAGE_PNG_VALUE)
+        public ResponseEntity<byte[]> getWhatsAppCertificateImage(
+                        @Parameter(description = "Pass UUID") @PathVariable UUID passId) {
+                var passOpt = eventPassRepository.findByIdWithEventAndDaysAndAttendee(passId);
+                if (passOpt.isEmpty() || !checkInRepository.existsByPassId(passId)) {
+                        return ResponseEntity.notFound().build();
+                }
+                var pass = passOpt.get();
+                var attendee = pass.getAttendee();
+                String attendeeName = (attendee != null && attendee.getFullName() != null && !attendee.getFullName().isBlank())
+                                ? attendee.getFullName().trim()
+                                : "Participant";
+                var artifact = certificateGenerationService.getOrGenerateCertificate(
+                                pass.getEvent().getId(), passId, attendeeName);
+                byte[] pngBytes = artifact.getPngBytes();
+                if (pngBytes == null || pngBytes.length == 0) {
+                        return ResponseEntity.notFound().build();
+                }
+                return ResponseEntity.ok()
+                                .contentType(MediaType.IMAGE_PNG)
+                                .contentLength(pngBytes.length)
+                                .header(HttpHeaders.CONTENT_DISPOSITION, "inline; filename=\"certificate-" + passId + ".png\"")
+                                .header(HttpHeaders.CACHE_CONTROL, "public, max-age=86400")
+                                .body(pngBytes);
         }
 
         @Operation(summary = "List and search passes by event", description = "Retrieves paginated passes for an event with server-side search, filtering, and sorting. Requires PASS_VIEW permission.")

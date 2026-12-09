@@ -39,6 +39,7 @@ public class CertificateGenerationService {
 
     public static final String CERTIFICATE_RESOURCE_PATH = "/passes/certificate - rcf.png";
     public static final String CERTIFICATE_FILENAME = "certificate.pdf";
+    public static final String CERTIFICATE_IMAGE_FILENAME = "certificate.png";
 
     // Measured coordinates on 3508 x 2481 static certificate artwork:
     // Horizontal blank line spans x=[1835..3040], y=[1843..1848].
@@ -142,16 +143,17 @@ public class CertificateGenerationService {
         Path pdfPath = getCertificatePdfPath(eventId, passId);
         Path pngPath = getCertificatePngPath(eventId, passId);
 
-        if (!forceRegenerate && Files.exists(pdfPath) && Files.isRegularFile(pdfPath)) {
+        if (!forceRegenerate && Files.exists(pdfPath) && Files.isRegularFile(pdfPath)
+                && Files.exists(pngPath) && Files.isRegularFile(pngPath)) {
             try {
                 byte[] existingPdf = Files.readAllBytes(pdfPath);
-                byte[] existingPng = Files.exists(pngPath) ? Files.readAllBytes(pngPath) : null;
-                if (existingPdf.length > 0) {
+                byte[] existingPng = Files.readAllBytes(pngPath);
+                if (existingPdf.length > 0 && existingPng.length > 0) {
                     return new CertificateArtifact(existingPdf, existingPng, pdfPath.toString(), pngPath.toString(),
                             0, List.of(normalizedName));
                 }
             } catch (IOException e) {
-                log.warn("Could not read cached certificate PDF at {}; regenerating: {}", pdfPath, e.getMessage());
+                log.warn("Could not read cached certificate artifacts at {}; regenerating: {}", pdfPath, e.getMessage());
             }
         }
 

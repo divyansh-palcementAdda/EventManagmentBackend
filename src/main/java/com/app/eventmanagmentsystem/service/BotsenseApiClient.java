@@ -159,17 +159,12 @@ public class BotsenseApiClient {
                 }
             }
             if (rawHeaderType == null) {
-                String tplNameLower = map.get("name") != null ? map.get("name").toString().toLowerCase() : "";
                 Object mediaUrl = firstNonNull(map, "header_handle", "headerHandle", "header_url", "headerUrl", "media_url", "mediaUrl");
                 if (mediaUrl != null) {
                     String s = mediaUrl.toString().toLowerCase();
-                    if (s.endsWith(".pdf") || tplNameLower.contains("certificate")) {
-                        rawHeaderType = "DOCUMENT";
-                    } else {
-                        rawHeaderType = "IMAGE";
-                    }
+                    rawHeaderType = s.endsWith(".pdf") ? "DOCUMENT" : "IMAGE";
                 } else if (map.get("example") instanceof Map<?, ?> topExample && topExample.get("header_handle") != null) {
-                    rawHeaderType = tplNameLower.contains("certificate") ? "DOCUMENT" : "IMAGE";
+                    rawHeaderType = "IMAGE";
                 }
             }
         }
@@ -311,7 +306,7 @@ public class BotsenseApiClient {
         String cleanPhone = formatPhoneNumber(to);
 
         BotsenseMessageRequest.DocumentContent doc = BotsenseMessageRequest.DocumentContent.builder()
-                .id(mediaId)
+                .id(parseNumericId(mediaId))
                 .link(publicLink)
                 .filename(filename != null ? filename : "Event-Pass.pdf")
                 .caption(caption != null ? caption : "Your official event pass")
@@ -366,12 +361,18 @@ public class BotsenseApiClient {
 
             Map<String, Object> respBody = response.getBody();
             if (respBody != null) {
-                if (respBody.get("id") != null) {
-                    return respBody.get("id").toString();
+                log.info("Botsense media upload response keys: {}", respBody.keySet());
+                String resolved = extractMediaRefFromMap(respBody);
+                if (resolved != null) {
+                    return resolved;
                 }
                 Object nestedData = respBody.get("data");
-                if (nestedData instanceof Map<?, ?> dataMap && dataMap.get("id") != null) {
-                    return dataMap.get("id").toString();
+                if (nestedData instanceof Map<?, ?> dataMap) {
+                    log.info("Botsense media upload data keys: {}", dataMap.keySet());
+                    String nestedResolved = extractMediaRefFromMap(dataMap);
+                    if (nestedResolved != null) {
+                        return nestedResolved;
+                    }
                 }
             }
             throw new RuntimeException("Media upload response did not include media ID");
@@ -617,6 +618,7 @@ public class BotsenseApiClient {
                                 Map<String, Object> docMap = new LinkedHashMap<>();
                                 if (p.getDocument().getId() != null) docMap.put("id", p.getDocument().getId());
                                 if (p.getDocument().getLink() != null) docMap.put("link", sanitizeUrlForLog(p.getDocument().getLink()));
+                                if (p.getDocument().getFilename() != null) docMap.put("filename", p.getDocument().getFilename());
                                 pMap.put("document", docMap);
                             }
                             paramList.add(pMap);
@@ -630,6 +632,36 @@ public class BotsenseApiClient {
             out.put("template", tplMap);
         }
         return out;
+    }
+
+    public static Long parseNumericId(String raw) {
+        if (raw == null) return null;
+        String trimmed = raw.trim();
+        if (!trimmed.matches("\\d+")) {
+            return null;
+        }
+        try {
+            return Long.parseLong(trimmed);
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    private String extractMediaRefFromMap(Map<?, ?> map) {
+        for (String numericKey : List.of("meta_media_id", "metaMediaId", "media_id", "mediaId", "fb_media_id")) {
+            Object v = map.get(numericKey);
+            if (v != null && parseNumericId(v.toString()) != null) {
+                return v.toString().trim();
+            }
+        }
+        for (String urlKey : List.of("url", "media_url", "mediaUrl", "public_url", "publicUrl", "link")) {
+            Object v = map.get(urlKey);
+            if (v != null && v.toString().trim().toLowerCase().startsWith("https://")) {
+                return v.toString().trim();
+            }
+        }
+        Object idVal = map.get("id");
+        return idVal != null ? idVal.toString().trim() : null;
     }
 
     public static String sanitizeUrlForLog(String rawUrl) {

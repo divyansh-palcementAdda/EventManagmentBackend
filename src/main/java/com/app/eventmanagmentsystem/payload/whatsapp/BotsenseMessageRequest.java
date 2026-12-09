@@ -148,7 +148,7 @@ public class BotsenseMessageRequest {
     @AllArgsConstructor
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public static class DocumentContent {
-        private String id;
+        private Long id;
         private String link;
         private String caption;
         private String filename;

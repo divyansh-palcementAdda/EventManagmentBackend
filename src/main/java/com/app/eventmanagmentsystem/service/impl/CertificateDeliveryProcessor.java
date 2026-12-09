@@ -129,12 +129,14 @@ public class CertificateDeliveryProcessor {
             return;
         }
 
-        // 2. Generate or load cached certificate.pdf
+        // 2. Generate or load cached certificate PDF + PNG
         byte[] pdfBytes;
+        byte[] pngBytes;
         try {
             CertificateGenerationService.CertificateArtifact artifact = certificateGenerationService.getOrGenerateCertificate(
                     job.getEventId(), job.getPassId(), eligibility.attendeeName, false);
             pdfBytes = artifact.getPdfBytes();
+            pngBytes = artifact.getPngBytes();
             transactionTemplate.executeWithoutResult(status -> {
                 CertificateDeliveryJob j = certificateRepository.findById(jobId).orElse(null);
                 if (j != null) {
@@ -171,7 +173,7 @@ public class CertificateDeliveryProcessor {
             }
         }
 
-        // 4. Independent WhatsApp Channel (PDF document via Botsense)
+        // 4. Independent WhatsApp Channel (certificate PNG image via Botsense)
         if (job.getWhatsappStatus() == ChannelDeliveryStatus.PENDING || job.getWhatsappStatus() == ChannelDeliveryStatus.FAILED) {
             WhatsAppNotificationSettings settings = transactionTemplate.execute(status -> settingsService.getOrCreateSettings());
             if (settings == null || !settings.isIntegrationEnabled() || !settings.isCertificateNotificationEnabled()) {
@@ -183,7 +185,7 @@ public class CertificateDeliveryProcessor {
             } else if (eligibility.recipientMobile == null || eligibility.recipientMobile.isBlank()) {
                 markWhatsAppSkipped(jobId);
             } else {
-                waRetryNeeded = deliverWhatsApp(job, eligibility.attendeeName, eligibility.recipientMobile, pdfBytes, settings);
+                waRetryNeeded = deliverWhatsApp(job, eligibility.attendeeName, eligibility.recipientMobile, pngBytes, settings);
             }
         }
 
@@ -275,22 +277,28 @@ public class CertificateDeliveryProcessor {
     }
 
     /**
-     * Sends certificate.pdf via Botsense using an APPROVED DOCUMENT-header template.
-     * Never sends a PDF document to an IMAGE or headerless template, and never sends unapproved templates.
+     * Sends personalized certificate PNG image via Botsense using an APPROVED IMAGE-header template.
+     * PDF is reserved for Email only; WhatsApp sends the certificate image + message body.
+     * Never sends unapproved templates or non-IMAGE templates.
      * Returns true if a bounded retry should be scheduled.
      */
     private boolean deliverWhatsApp(CertificateDeliveryJob job, String attendeeName, String recipientMobile,
-                                    byte[] pdfBytes, WhatsAppNotificationSettings settings) {
+                                    byte[] pngBytes, WhatsAppNotificationSettings settings) {
         if (!botsenseApiClient.isConfigured()) {
             saveWhatsAppFailure(job.getId(), ChannelDeliveryStatus.FAILED, "NOT_CONFIGURED",
                     "Botsense API credentials not configured.", null, recipientMobile, resolveCertificateTemplateName(settings));
             return false;
         }
+        if (pngBytes == null || pngBytes.length == 0) {
+            saveWhatsAppFailure(job.getId(), ChannelDeliveryStatus.FAILED, "IMAGE_GENERATION_ERROR",
+                    "Certificate PNG image bytes unavailable.", null, recipientMobile, resolveCertificateTemplateName(settings));
+            return true;
+        }
 
         String templateName = resolveCertificateTemplateName(settings);
         String templateLang = resolveCertificateTemplateLanguage(settings);
 
-        // 1. Validate live template metadata to guarantee an APPROVED DOCUMENT-header template exists
+        // 1. Validate live template metadata to guarantee an APPROVED IMAGE-header template exists
         BotsenseTemplateItem liveTpl = findLiveTemplate(templateName, templateLang);
         if (liveTpl != null) {
             if (liveTpl.getStatus() != null && !"APPROVED".equalsIgnoreCase(liveTpl.getStatus())) {
@@ -300,9 +308,10 @@ public class CertificateDeliveryProcessor {
                 return false;
             }
             String headerType = WhatsAppNotificationService.resolveTemplateHeaderType(liveTpl);
-            if (!"DOCUMENT".equalsIgnoreCase(headerType)) {
+            if (!"IMAGE".equalsIgnoreCase(headerType) && !"MEDIA".equalsIgnoreCase(headerType)) {
                 saveWhatsAppFailure(job.getId(), ChannelDeliveryStatus.FAILED, "INCOMPATIBLE_HEADER_TYPE",
-                        "Certificate template '" + templateName + "' has headerType=" + headerType + " instead of DOCUMENT. Submit an approved DOCUMENT-header template.",
+                        "Certificate template '" + templateName + "' has headerType=" + headerType
+                                + " instead of IMAGE. Select an approved IMAGE-header template for WhatsApp certificate image delivery.",
                         null, recipientMobile, templateName);
                 return false;
             }
@@ -311,17 +320,23 @@ public class CertificateDeliveryProcessor {
             List<BotsenseTemplateItem> available = safeListTemplates();
             if (!available.isEmpty()) {
                 saveWhatsAppFailure(job.getId(), ChannelDeliveryStatus.FAILED, "TEMPLATE_NOT_FOUND",
-                        "No approved DOCUMENT-header template named '" + templateName + "' found in Botsense.",
+                        "No approved IMAGE-header template named '" + templateName + "' found in Botsense.",
                         null, recipientMobile, templateName);
                 return false;
             }
         }
 
-        // 2. Upload PDF once (or reuse cached media ID on transient retry)
+        // Align language with Botsense's live translation code (e.g. en_US vs en) to avoid Meta #132001
+        String effectiveLang = (liveTpl != null && liveTpl.getLanguage() != null && !liveTpl.getLanguage().isBlank())
+                ? liveTpl.getLanguage().trim()
+                : templateLang;
+
+        // 2. Obtain media reference: uploadMedia (image/png) once or fall back to public HTTPS PNG endpoint
         String mediaId = job.getWhatsappMediaId();
         if (mediaId == null || mediaId.isBlank()) {
             try {
-                mediaId = botsenseApiClient.uploadMedia(pdfBytes, CertificateGenerationService.CERTIFICATE_FILENAME, "application/pdf");
+                mediaId = botsenseApiClient.uploadMedia(
+                        pngBytes, CertificateGenerationService.CERTIFICATE_IMAGE_FILENAME, "image/png");
                 final String cachedMediaId = mediaId;
                 transactionTemplate.executeWithoutResult(status -> {
                     CertificateDeliveryJob j = certificateRepository.findById(job.getId()).orElse(null);
@@ -332,18 +347,29 @@ public class CertificateDeliveryProcessor {
                     }
                 });
             } catch (Exception uploadEx) {
-                saveWhatsAppFailure(job.getId(), ChannelDeliveryStatus.FAILED, "MEDIA_UPLOAD_FAILED",
-                        truncate(uploadEx.getMessage(), 450), null, recipientMobile, templateName);
-                return true;
+                log.warn("Botsense image upload failed for job {} (falling back to HTTPS certificate image URL): {}",
+                        job.getId(), uploadEx.getMessage());
             }
         }
 
-        // 3. Build compliant DOCUMENT-header + 3-body-param template components
+        // 3. Build compliant IMAGE-header + 3-body-param template components
+        // Leadsense schema strictly requires image.id to be [integer, null] (never "ls_med_..." strings).
+        Long numericMediaId = BotsenseApiClient.parseNumericId(mediaId);
+        String imageLink = null;
+        if (numericMediaId == null) {
+            if (mediaId != null && mediaId.trim().toLowerCase().startsWith("https://")) {
+                imageLink = mediaId.trim();
+            } else {
+                imageLink = buildPublicCertificateImageUrl(job.getPassId());
+            }
+            log.info("Certificate job {} using HTTPS image.link={} (rawMediaId={})",
+                    job.getId(), BotsenseApiClient.sanitizeUrlForLog(imageLink), mediaId);
+        }
         List<BotsenseMessageRequest.Component> components = buildCertificateTemplateComponents(
-                liveTpl, mediaId, attendeeName, job.getPassNumber(), job.getEventDateLabel());
+                liveTpl, numericMediaId, imageLink, attendeeName, job.getPassNumber(), job.getEventDateLabel());
 
         BotsenseMessageResponse response = botsenseApiClient.sendTemplateMessage(
-                recipientMobile, templateName, templateLang, components);
+                recipientMobile, templateName, effectiveLang, components);
 
         if (response != null && response.getError() == null) {
             String providerMsgId = response.resolveMessageId();
@@ -399,20 +425,35 @@ public class CertificateDeliveryProcessor {
         return !isPermanent;
     }
 
+    private String buildPublicCertificateImageUrl(UUID passId) {
+        String baseUrl = botsenseProperties.getMediaPublicBaseUrl();
+        if (baseUrl == null || baseUrl.isBlank()) {
+            baseUrl = "https://event.areyoureporting.com";
+        }
+        baseUrl = WhatsAppNotificationService.sanitizePublicBaseUrl(baseUrl);
+        return baseUrl + "/api/v1/passes/" + passId + "/whatsapp-certificate-image";
+    }
+
     private List<BotsenseMessageRequest.Component> buildCertificateTemplateComponents(
-            BotsenseTemplateItem liveTpl, String mediaId, String attendeeName, String passNumber, String eventDate) {
+            BotsenseTemplateItem liveTpl, Long numericMediaId, String imageLink,
+            String attendeeName, String passNumber, String eventDate) {
         List<BotsenseMessageRequest.Component> components = new ArrayList<>();
 
-        // Header: DOCUMENT media ID + certificate.pdf filename
+        // Header: integer Meta IMAGE media ID OR public HTTPS PNG link (never non-integer string ID)
+        BotsenseMessageRequest.MediaContent.MediaContentBuilder imgBuilder =
+                BotsenseMessageRequest.MediaContent.builder();
+        if (numericMediaId != null) {
+            imgBuilder.id(numericMediaId);
+        } else if (imageLink != null && !imageLink.isBlank()) {
+            imgBuilder.link(imageLink);
+        }
+
         components.add(BotsenseMessageRequest.Component.builder()
                 .type("header")
                 .parameters(List.of(
                         BotsenseMessageRequest.Parameter.builder()
-                                .type("document")
-                                .document(BotsenseMessageRequest.DocumentContent.builder()
-                                        .id(mediaId)
-                                        .filename(CertificateGenerationService.CERTIFICATE_FILENAME)
-                                        .build())
+                                .type("image")
+                                .image(imgBuilder.build())
                                 .build()
                 ))
                 .build());

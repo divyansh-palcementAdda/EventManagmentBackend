@@ -69,12 +69,11 @@ public class WhatsAppSettingsService {
             log.info("Auto-migrated pass activation template from legacy 'rcf_activation_pass' to 'rcf_activation_01'");
         }
         if (settings.getCertificateTemplateName() == null
-                || settings.getCertificateTemplateName().isBlank()
-                || "rcf_certificate_01".equalsIgnoreCase(settings.getCertificateTemplateName().trim())) {
+                || settings.getCertificateTemplateName().isBlank()) {
             settings.setCertificateTemplateName(defaultCertTemplateName());
             settings.setUpdatedAt(Instant.now());
             settings = settingsRepository.save(settings);
-            log.info("Auto-migrated certificate template to '{}'", settings.getCertificateTemplateName());
+            log.info("Initialized default certificate template '{}'", settings.getCertificateTemplateName());
         }
 
         return settings;
@@ -194,16 +193,19 @@ public class WhatsAppSettingsService {
                 && !request.getCertificateTemplateLanguage().isBlank())
                 ? request.getCertificateTemplateLanguage().trim()
                 : resolveCertificateTemplateLanguage(s);
+        BotsenseTemplateItem matchedCertTpl = null;
         if (request.getCertificateTemplateName() != null && !request.getCertificateTemplateName().isBlank()) {
             String targetCertTpl = request.getCertificateTemplateName().trim();
             if (request.isCertificateNotificationEnabled()) {
-                validateApprovedTemplateIfAvailable(targetCertTpl, requestedCertLang, "DOCUMENT", true);
+                matchedCertTpl = validateApprovedTemplateIfAvailable(targetCertTpl, requestedCertLang, "IMAGE", true);
             }
             s.setCertificateTemplateName(targetCertTpl);
         } else if (request.isCertificateNotificationEnabled()) {
-            validateApprovedTemplateIfAvailable(resolveCertificateTemplateName(s), requestedCertLang, "DOCUMENT", true);
+            matchedCertTpl = validateApprovedTemplateIfAvailable(resolveCertificateTemplateName(s), requestedCertLang, "IMAGE", true);
         }
-        if (request.getCertificateTemplateLanguage() != null && !request.getCertificateTemplateLanguage().isBlank()) {
+        if (matchedCertTpl != null && matchedCertTpl.getLanguage() != null && !matchedCertTpl.getLanguage().isBlank()) {
+            s.setCertificateTemplateLanguage(matchedCertTpl.getLanguage().trim());
+        } else if (request.getCertificateTemplateLanguage() != null && !request.getCertificateTemplateLanguage().isBlank()) {
             s.setCertificateTemplateLanguage(requestedCertLang);
         }
         if (request.getCertificateDelayMinutes() != null) {
@@ -248,18 +250,18 @@ public class WhatsAppSettingsService {
         return botsenseApiClient.listTemplates();
     }
 
-    private void validateApprovedTemplateIfAvailable(String templateName, String language) {
-        validateApprovedTemplateIfAvailable(templateName, language, null, false);
+    private BotsenseTemplateItem validateApprovedTemplateIfAvailable(String templateName, String language) {
+        return validateApprovedTemplateIfAvailable(templateName, language, null, false);
     }
 
-    private void validateApprovedTemplateIfAvailable(String templateName, String language, String requiredHeaderType,
-                                                     boolean allowMissingTemplate) {
+    private BotsenseTemplateItem validateApprovedTemplateIfAvailable(String templateName, String language, String requiredHeaderType,
+                                                                     boolean allowMissingTemplate) {
         if (!botsenseApiClient.isConfigured()) {
-            return;
+            return null;
         }
         List<BotsenseTemplateItem> available = botsenseApiClient.listTemplates();
         if (available == null || available.isEmpty()) {
-            return; // Offline or provider listing unavailable; do not block settings save in unit tests
+            return null; // Offline or provider listing unavailable; do not block settings save in unit tests
         }
 
         BotsenseTemplateItem matched = null;
@@ -278,9 +280,9 @@ public class WhatsAppSettingsService {
 
         if (matched == null) {
             if (allowMissingTemplate) {
-                log.warn("WhatsApp template '{}' was not found in Botsense approved templates yet; saving setting anyway (WhatsApp delivery will wait until an APPROVED DOCUMENT template is available).",
-                        templateName);
-                return;
+                log.warn("WhatsApp template '{}' was not found in Botsense approved templates yet; saving setting anyway (WhatsApp delivery will wait until an APPROVED {} template is available).",
+                        templateName, requiredHeaderType != null ? requiredHeaderType : "matching");
+                return null;
             }
             throw new com.app.eventmanagmentsystem.exceptions.InvalidRequestException(
                     "WhatsApp template '" + templateName + "' was not found in Botsense approved templates.");
@@ -291,7 +293,10 @@ public class WhatsAppSettingsService {
                     "WhatsApp template '" + templateName + "' is not APPROVED (status: " + matched.getStatus() + ").");
         }
         String headerType = WhatsAppNotificationService.resolveTemplateHeaderType(matched);
-        if (requiredHeaderType != null && !requiredHeaderType.equalsIgnoreCase(headerType)) {
+        boolean compatible = requiredHeaderType == null
+                || requiredHeaderType.equalsIgnoreCase(headerType)
+                || ("IMAGE".equalsIgnoreCase(requiredHeaderType) && "MEDIA".equalsIgnoreCase(headerType));
+        if (!compatible) {
             throw new com.app.eventmanagmentsystem.exceptions.InvalidRequestException(
                     "WhatsApp template '" + templateName + "' must use a " + requiredHeaderType
                             + " header (found: " + headerType + ").");
@@ -300,6 +305,7 @@ public class WhatsAppSettingsService {
                 WhatsAppNotificationService.resolveTemplateBodyText(matched)).size();
         log.info("Validated Botsense template [{} ({})]: status={}, headerType={}, bodyParams={}",
                 matched.getName(), matched.getLanguage(), matched.getStatus(), headerType, bodyVars);
+        return matched;
     }
 
     private WhatsAppSettingsResponse toResponse(WhatsAppNotificationSettings s, Boolean connected, String error) {

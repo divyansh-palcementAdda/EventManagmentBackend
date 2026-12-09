@@ -194,6 +194,7 @@ public class CertificateDeliveryService {
         if (job.getWhatsappStatus() == ChannelDeliveryStatus.FAILED
                 || (includeWhatsAppIfUnknown && job.getWhatsappStatus() == ChannelDeliveryStatus.UNKNOWN)) {
             job.setWhatsappStatus(ChannelDeliveryStatus.PENDING);
+            job.setWhatsappMediaId(null);
             job.setWhatsappError("Authorized admin resend by " + operator);
         }
 
