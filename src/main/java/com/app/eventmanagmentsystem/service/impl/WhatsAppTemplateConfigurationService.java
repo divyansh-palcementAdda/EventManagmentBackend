@@ -10,8 +10,12 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Instant;
 import java.util.*;
@@ -29,65 +33,83 @@ public class WhatsAppTemplateConfigurationService {
     private final BotsenseApiClient botsenseApiClient;
     private final ObjectMapper objectMapper;
 
-    @Transactional
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private PlatformTransactionManager transactionManager;
+
     public void ensureDefaultTemplatesSeeded() {
-        seedIfMissing(
-                WhatsAppTemplateConfig.builder()
-                        .templateKey(WhatsAppCampaignType.MIDNIGHT_PASS_REMINDER.name())
-                        .templateName("rcf_reminder_today")
-                        .language("en")
-                        .category("UTILITY")
-                        .approvalStatus("APPROVED")
-                        .headerFormat("IMAGE")
-                        .headerMediaBehavior("DYNAMIC_IMAGE")
-                        .artworkType("MIDNIGHT_REMINDER")
-                        .staticArtworkPath("/passes/RCF 2026 Pass Reminder.png")
-                        .bodyParametersJson("[{\"index\":1,\"key\":\"remainingDays\",\"label\":\"Remaining Days\",\"description\":\"Eligible event days remaining from scheduled date\",\"sampleValue\":\"2\",\"source\":\"AUTO_REMAINING_DAYS\",\"required\":true},{\"index\":2,\"key\":\"validDates\",\"label\":\"Valid Event Dates\",\"description\":\"Attendee eligible event dates (e.g. 11th & 12th December or Only 12th December)\",\"sampleValue\":\"11th & 12th December\",\"source\":\"AUTO_ELIGIBLE_DATES\",\"required\":true}]")
-                        .buttonParametersJson("[]")
-                        .purpose("12:00 AM IST Midnight Pass Reminder with personalized QR, sequence #, attendee name, remaining days, and valid dates.")
-                        .mismatchNotes("Inspect live Botsense schema to confirm whether header accepts dynamic image parameter or uses a fixed header image; blocks unsafe header override if flagged FIXED_IMAGE.")
-                        .proposedTemplateUpdateJson("{\"name\":\"rcf_reminder_today_v2\",\"language\":\"en\",\"category\":\"UTILITY\",\"components\":[{\"type\":\"HEADER\",\"format\":\"IMAGE\",\"example\":{\"header_handle\":\"dynamic_personalized_png\"}},{\"type\":\"BODY\",\"text\":\"Reminder: {{1}} day(s) left for your RCF 2026 entry on {{2}}.\"}]}")
-                        .enabled(true)
-                        .build()
-        );
+        synchronized (WhatsAppTemplateConfigurationService.class) {
+            seedIfMissingSafe(
+                    WhatsAppTemplateConfig.builder()
+                            .templateKey(WhatsAppCampaignType.MIDNIGHT_PASS_REMINDER.name())
+                            .templateName("rcf_reminder_today")
+                            .language("en")
+                            .category("UTILITY")
+                            .approvalStatus("APPROVED")
+                            .headerFormat("IMAGE")
+                            .headerMediaBehavior("DYNAMIC_IMAGE")
+                            .artworkType("MIDNIGHT_REMINDER")
+                            .staticArtworkPath("/passes/RCF 2026 Pass Reminder.png")
+                            .bodyParametersJson("[{\"index\":1,\"key\":\"remainingDays\",\"label\":\"Remaining Days\",\"description\":\"Eligible event days remaining from scheduled date\",\"sampleValue\":\"2\",\"source\":\"AUTO_REMAINING_DAYS\",\"required\":true},{\"index\":2,\"key\":\"validDates\",\"label\":\"Valid Event Dates\",\"description\":\"Attendee eligible event dates (e.g. 11th & 12th December or Only 12th December)\",\"sampleValue\":\"11th & 12th December\",\"source\":\"AUTO_ELIGIBLE_DATES\",\"required\":true}]")
+                            .buttonParametersJson("[]")
+                            .purpose("12:00 AM IST Midnight Pass Reminder with personalized QR, sequence #, attendee name, remaining days, and valid dates.")
+                            .mismatchNotes("Inspect live Botsense schema to confirm whether header accepts dynamic image parameter or uses a fixed header image; blocks unsafe header override if flagged FIXED_IMAGE.")
+                            .proposedTemplateUpdateJson("{\"name\":\"rcf_reminder_today_v2\",\"language\":\"en\",\"category\":\"UTILITY\",\"components\":[{\"type\":\"HEADER\",\"format\":\"IMAGE\",\"example\":{\"header_handle\":\"dynamic_personalized_png\"}},{\"type\":\"BODY\",\"text\":\"Reminder: {{1}} day(s) left for your RCF 2026 entry on {{2}}.\"}]}")
+                            .enabled(true)
+                            .build()
+            );
 
-        seedIfMissing(
-                WhatsAppTemplateConfig.builder()
-                        .templateKey(WhatsAppCampaignType.ITINERARY.name())
-                        .templateName("iternary_template_rcf_final_last")
-                        .language("en_US")
-                        .category("UTILITY")
-                        .approvalStatus("APPROVED")
-                        .headerFormat("IMAGE")
-                        .headerMediaBehavior("STATIC_ASSET_IMAGE")
-                        .artworkType("ITINERARY_STATIC")
-                        .staticArtworkPath("/passes/Renaissance Coffee Festival Guide.png")
-                        .bodyParametersJson("[{\"index\":1,\"key\":\"attendeeName\",\"label\":\"Attendee Name\",\"description\":\"Attendee full name\",\"sampleValue\":\"Ayaan Khan\",\"source\":\"AUTO_ATTENDEE_NAME\",\"required\":true},{\"index\":2,\"key\":\"validDates\",\"label\":\"Event Dates\",\"description\":\"Attendee eligible event dates\",\"sampleValue\":\"11th & 12th December\",\"source\":\"AUTO_ELIGIBLE_DATES\",\"required\":true}]")
-                        .buttonParametersJson("[]")
-                        .purpose("9:00 AM IST Festival Itinerary & Coffee/Food Trail Guide using untouched artwork.")
-                        .enabled(true)
-                        .build()
-        );
+            seedIfMissingSafe(
+                    WhatsAppTemplateConfig.builder()
+                            .templateKey(WhatsAppCampaignType.ITINERARY.name())
+                            .templateName("iternary_template_rcf_final_last")
+                            .language("en_US")
+                            .category("UTILITY")
+                            .approvalStatus("APPROVED")
+                            .headerFormat("IMAGE")
+                            .headerMediaBehavior("STATIC_ASSET_IMAGE")
+                            .artworkType("ITINERARY_STATIC")
+                            .staticArtworkPath("/passes/Renaissance Coffee Festival Guide.png")
+                            .bodyParametersJson("[{\"index\":1,\"key\":\"attendeeName\",\"label\":\"Attendee Name\",\"description\":\"Attendee full name\",\"sampleValue\":\"Ayaan Khan\",\"source\":\"AUTO_ATTENDEE_NAME\",\"required\":true},{\"index\":2,\"key\":\"validDates\",\"label\":\"Event Dates\",\"description\":\"Attendee eligible event dates\",\"sampleValue\":\"11th & 12th December\",\"source\":\"AUTO_ELIGIBLE_DATES\",\"required\":true}]")
+                            .buttonParametersJson("[]")
+                            .purpose("9:00 AM IST Festival Itinerary & Coffee/Food Trail Guide using untouched artwork.")
+                            .enabled(true)
+                            .build()
+            );
 
-        seedIfMissing(
-                WhatsAppTemplateConfig.builder()
-                        .templateKey(WhatsAppCampaignType.GATE_OPEN_REMINDER.name())
-                        .templateName("rcf_reminder_3pmgatemessage_01")
-                        .language("en_US")
-                        .category("UTILITY")
-                        .approvalStatus("APPROVED")
-                        .headerFormat("IMAGE")
-                        .headerMediaBehavior("DYNAMIC_IMAGE")
-                        .artworkType("GATE_REMINDER")
-                        .staticArtworkPath("/passes/rcf whatsapp1.png")
-                        .bodyParametersJson("[{\"index\":1,\"key\":\"attendeeName\",\"label\":\"Attendee Name\",\"description\":\"Attendee full name\",\"sampleValue\":\"Ayaan Khan\",\"source\":\"AUTO_ATTENDEE_NAME\",\"required\":true},{\"index\":2,\"key\":\"passNumber\",\"label\":\"Pass Number\",\"description\":\"Approved template {{2}} strictly maps to Pass Number (e.g. RCF26-XXXX-0001)\",\"sampleValue\":\"RCF26-A7K9P2XQ-0001\",\"source\":\"AUTO_PASS_NUMBER\",\"required\":true}]")
-                        .buttonParametersJson("[]")
-                        .purpose("2:30 PM IST Soft Entry Reminder before gates open at 3:00 PM with personalized entry pass QR artwork.")
-                        .mismatchNotes("Approved template {{2}} is strictly Pass Number, not eligible dates. Updated 3-variable template rcf_reminder_3pmgatemessage_02 ({{1}}=Attendee Name, {{2}}=Pass Number, {{3}}=Valid Dates) is prepared and pending provider approval.")
-                        .proposedTemplateUpdateJson("{\"name\":\"rcf_reminder_3pmgatemessage_02\",\"language\":\"en_US\",\"category\":\"UTILITY\",\"status\":\"PENDING_SUBMISSION\",\"components\":[{\"type\":\"HEADER\",\"format\":\"IMAGE\",\"example\":{\"header_handle\":\"dynamic_personalized_png\"}},{\"type\":\"BODY\",\"text\":\"Hello {{1}}, entry gates open at 3:00 PM! Present Pass {{2}} (Valid: {{3}}) at the gate.\"}]}")
-                        .enabled(true)
-                        .build()
-        );
+            seedIfMissingSafe(
+                    WhatsAppTemplateConfig.builder()
+                            .templateKey(WhatsAppCampaignType.GATE_OPEN_REMINDER.name())
+                            .templateName("rcf_reminder_3pmgatemessage_01")
+                            .language("en_US")
+                            .category("UTILITY")
+                            .approvalStatus("APPROVED")
+                            .headerFormat("IMAGE")
+                            .headerMediaBehavior("DYNAMIC_IMAGE")
+                            .artworkType("GATE_REMINDER")
+                            .staticArtworkPath("/passes/rcf whatsapp1.png")
+                            .bodyParametersJson("[{\"index\":1,\"key\":\"attendeeName\",\"label\":\"Attendee Name\",\"description\":\"Attendee full name\",\"sampleValue\":\"Ayaan Khan\",\"source\":\"AUTO_ATTENDEE_NAME\",\"required\":true},{\"index\":2,\"key\":\"passNumber\",\"label\":\"Pass Number\",\"description\":\"Approved template {{2}} strictly maps to Pass Number (e.g. RCF26-XXXX-0001)\",\"sampleValue\":\"RCF26-A7K9P2XQ-0001\",\"source\":\"AUTO_PASS_NUMBER\",\"required\":true}]")
+                            .buttonParametersJson("[]")
+                            .purpose("2:30 PM IST Soft Entry Reminder before gates open at 3:00 PM with personalized entry pass QR artwork.")
+                            .mismatchNotes("Approved template {{2}} is strictly Pass Number, not eligible dates. Updated 3-variable template rcf_reminder_3pmgatemessage_02 ({{1}}=Attendee Name, {{2}}=Pass Number, {{3}}=Valid Dates) is prepared and pending provider approval.")
+                            .proposedTemplateUpdateJson("{\"name\":\"rcf_reminder_3pmgatemessage_02\",\"language\":\"en_US\",\"category\":\"UTILITY\",\"status\":\"PENDING_SUBMISSION\",\"components\":[{\"type\":\"HEADER\",\"format\":\"IMAGE\",\"example\":{\"header_handle\":\"dynamic_personalized_png\"}},{\"type\":\"BODY\",\"text\":\"Hello {{1}}, entry gates open at 3:00 PM! Present Pass {{2}} (Valid: {{3}}) at the gate.\"}]}")
+                            .enabled(true)
+                            .build()
+            );
+        }
+    }
+
+    private void seedIfMissingSafe(WhatsAppTemplateConfig candidate) {
+        try {
+            if (transactionManager != null) {
+                TransactionTemplate tt = new TransactionTemplate(transactionManager);
+                tt.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+                tt.executeWithoutResult(tx -> seedIfMissing(candidate));
+            } else {
+                seedIfMissing(candidate);
+            }
+        } catch (DataIntegrityViolationException ignored) {
+            // Concurrent node already seeded this template key safely
+        }
     }
 
     private void seedIfMissing(WhatsAppTemplateConfig candidate) {

@@ -26,11 +26,23 @@ public interface WhatsAppCampaignDeliveryRepository
 
     boolean existsByDedupKey(String dedupKey);
 
+    @Query("SELECT d.dedupKey FROM WhatsAppCampaignDelivery d WHERE d.dedupKey IN :dedupKeys")
+    List<String> findExistingDedupKeys(@Param("dedupKeys") java.util.Collection<String> dedupKeys);
+
     Optional<WhatsAppCampaignDelivery> findByArtifactKey(String artifactKey);
 
     Optional<WhatsAppCampaignDelivery> findByProviderMessageId(String providerMessageId);
 
     List<WhatsAppCampaignDelivery> findByStatus(WhatsAppCampaignDeliveryStatus status);
+
+    @Query("SELECT d FROM WhatsAppCampaignDelivery d WHERE d.status = :status ORDER BY d.unknownOutcomeAt ASC, d.createdAt ASC")
+    List<WhatsAppCampaignDelivery> findByStatusLimited(
+            @Param("status") WhatsAppCampaignDeliveryStatus status,
+            Pageable pageable);
+
+    long countByStatus(WhatsAppCampaignDeliveryStatus status);
+
+    long countByStatusIn(List<WhatsAppCampaignDeliveryStatus> statuses);
 
     @Query("SELECT d.id FROM WhatsAppCampaignDelivery d " +
            "WHERE (d.status IN (:scheduledStatuses) AND d.scheduledAt <= :now) " +

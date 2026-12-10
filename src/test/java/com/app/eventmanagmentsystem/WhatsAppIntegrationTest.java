@@ -715,7 +715,7 @@ public class WhatsAppIntegrationTest {
                 testPass.getId().toString(), WhatsAppNotificationType.PASS_ACTIVATION).get(0);
 
         PassImageService failingImageService = mock(PassImageService.class);
-        when(failingImageService.getOrGenerateWhatsAppPassImage(eq(testPass.getId()), eq(true)))
+        when(failingImageService.getOrGenerateWhatsAppPassImage(eq(testPass.getId()), anyBoolean()))
                 .thenThrow(new RuntimeException("Temporary disk I/O error"));
 
         WhatsAppOutboxProcessor isolatedProcessor = new WhatsAppOutboxProcessor(

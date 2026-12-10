@@ -20,6 +20,7 @@ import java.util.UUID;
 @Entity
 @Table(name = "email_outbox", indexes = {
         @Index(name = "idx_eo_status_next_retry", columnList = "status, next_retry_at"),
+        @Index(name = "idx_eo_status_lease", columnList = "status, processing_lease_until"),
         @Index(name = "idx_eo_reference_id", columnList = "reference_id")
 })
 @Getter
@@ -61,6 +62,9 @@ public class EmailOutbox {
     @Column(name = "next_retry_at")
     private Instant nextRetryAt;
 
+    @Column(name = "processing_lease_until")
+    private Instant processingLeaseUntil;
+
     @Column(name = "last_error", length = 500)
     private String lastError;
 
@@ -70,6 +74,9 @@ public class EmailOutbox {
 
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;
+
+    @Column(name = "updated_at")
+    private Instant updatedAt;
 
     @Column(name = "sent_at")
     private Instant sentAt;

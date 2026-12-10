@@ -18,6 +18,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -38,6 +39,7 @@ public class WhatsAppOtpService {
     private final WhatsAppMessageLogRepository messageLogRepository;
     private final EventRepository eventRepository;
     private final BotsenseApiClient botsenseApiClient;
+    private final TransactionTemplate transactionTemplate;
 
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
     private static final Duration OTP_EXPIRY = Duration.ofMinutes(10);
@@ -49,7 +51,6 @@ public class WhatsAppOtpService {
         return s.isIntegrationEnabled() && s.isOtpVerificationEnabled();
     }
 
-    @Transactional
     public OtpVerificationResponse sendOtp(SendOtpRequest request) {
         if (!isOtpRequired(request.getEventId())) {
             return OtpVerificationResponse.builder()
@@ -60,37 +61,37 @@ public class WhatsAppOtpService {
 
         String mobile = BotsenseApiClient.formatPhoneNumber(request.getMobileNumber());
 
-        // Hourly rate limiting
-        long recentSends = otpVerificationRepository.countByMobileNumberAndCreatedAtAfter(
-                mobile, Instant.now().minus(Duration.ofHours(1)));
-        if (recentSends >= MAX_HOURLY_RESENDS) {
-            throw new InvalidRequestException("Too many OTP requests for this phone number. Please wait before retrying.");
-        }
-
-        // Generate 6-digit cryptographic OTP
+        // Generate 6-digit cryptographic OTP & persist inside a short DB tx (closed BEFORE external HTTP call)
         int codeInt = 100000 + SECURE_RANDOM.nextInt(900000);
         String otpCode = String.valueOf(codeInt);
         String otpHash = hashOtp(otpCode);
-
         Instant expiresAt = Instant.now().plus(OTP_EXPIRY);
 
-        Event event = null;
-        if (request.getEventId() != null) {
-            event = eventRepository.findById(request.getEventId()).orElse(null);
-        }
+        record OtpPreparedContext(UUID eventId, WhatsAppNotificationSettings settings) {}
+        OtpPreparedContext ctx = transactionTemplate.execute(tx -> {
+            long recentSends = otpVerificationRepository.countByMobileNumberAndCreatedAtAfter(
+                    mobile, Instant.now().minus(Duration.ofHours(1)));
+            if (recentSends >= MAX_HOURLY_RESENDS) {
+                throw new InvalidRequestException("Too many OTP requests for this phone number. Please wait before retrying.");
+            }
+            Event event = request.getEventId() != null
+                    ? eventRepository.findById(request.getEventId()).orElse(null)
+                    : null;
+            WhatsAppOtpVerification record = WhatsAppOtpVerification.builder()
+                    .mobileNumber(mobile)
+                    .event(event)
+                    .otpHash(otpHash)
+                    .expiresAt(expiresAt)
+                    .attemptCount(0)
+                    .verified(false)
+                    .build();
+            otpVerificationRepository.save(record);
+            return new OtpPreparedContext(event != null ? event.getId() : null, settingsService.getOrCreateSettings());
+        });
 
-        WhatsAppOtpVerification record = WhatsAppOtpVerification.builder()
-                .mobileNumber(mobile)
-                .event(event)
-                .otpHash(otpHash)
-                .expiresAt(expiresAt)
-                .attemptCount(0)
-                .verified(false)
-                .build();
-        otpVerificationRepository.save(record);
-
-        // Send through Botsense using configured template (e.g. 'rcf')
-        WhatsAppNotificationSettings settings = settingsService.getOrCreateSettings();
+        // External HTTP dispatch runs with zero DB connections/locks held
+        WhatsAppNotificationSettings settings = ctx != null ? ctx.settings() : settingsService.getOrCreateSettings();
+        UUID eventId = ctx != null ? ctx.eventId() : null;
         BotsenseMessageResponse response = botsenseApiClient.sendOtpTemplate(
                 mobile, otpCode, settings.getOtpTemplateName(), settings.getOtpTemplateLanguage());
 
@@ -101,19 +102,20 @@ public class WhatsAppOtpService {
         String errorMsg = (response != null && response.getError() != null)
                 ? response.getError().getMessage() : null;
 
-        // Message log
-        WhatsAppMessageLog logEntry = WhatsAppMessageLog.builder()
-                .recipientMobile(mobile)
-                .notificationType(WhatsAppNotificationType.OTP)
-                .eventId(event != null ? event.getId() : null)
-                .templateName(settings.getOtpTemplateName())
-                .providerMessageId(providerMsgId)
-                .status(status)
-                .errorCode(errorCode)
-                .errorMessage(errorMsg)
-                .sentAt(Instant.now())
-                .build();
-        messageLogRepository.save(logEntry);
+        transactionTemplate.executeWithoutResult(tx -> {
+            WhatsAppMessageLog logEntry = WhatsAppMessageLog.builder()
+                    .recipientMobile(mobile)
+                    .notificationType(WhatsAppNotificationType.OTP)
+                    .eventId(eventId)
+                    .templateName(settings.getOtpTemplateName())
+                    .providerMessageId(providerMsgId)
+                    .status(status)
+                    .errorCode(errorCode)
+                    .errorMessage(errorMsg)
+                    .sentAt(Instant.now())
+                    .build();
+            messageLogRepository.save(logEntry);
+        });
 
         log.info("Dispatched WhatsApp OTP to {} [status={}, providerId={}]",
                 maskMobile(mobile), status, providerMsgId);

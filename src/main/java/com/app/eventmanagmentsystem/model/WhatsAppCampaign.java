@@ -67,6 +67,16 @@ public class WhatsAppCampaign {
     @Builder.Default
     private int totalRecipients = 0;
 
+    @Column(name = "expand_completed", nullable = false)
+    @Builder.Default
+    private boolean expandCompleted = true;
+
+    @Column(name = "last_processed_sequence")
+    private Long lastProcessedSequence;
+
+    @Column(name = "processing_lease_until")
+    private Instant processingLeaseUntil;
+
     @Column(name = "created_by", length = 150)
     private String createdBy;
 

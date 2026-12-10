@@ -15,6 +15,9 @@ import java.util.UUID;
         @UniqueConstraint(name = "uq_wcd_dedup_key", columnNames = {"dedup_key"})
 }, indexes = {
         @Index(name = "idx_wcd_due", columnList = "status, scheduled_at, next_retry_at"),
+        @Index(name = "idx_wcd_due_sched", columnList = "status, scheduled_at, created_at"),
+        @Index(name = "idx_wcd_due_retry", columnList = "status, next_retry_at, created_at"),
+        @Index(name = "idx_wcd_event_att_type", columnList = "event_id, attendee_id, campaign_type"),
         @Index(name = "idx_wcd_lease", columnList = "status, processing_lease_until"),
         @Index(name = "idx_wcd_campaign", columnList = "campaign_id, status"),
         @Index(name = "idx_wcd_event_type", columnList = "event_id, campaign_type, status"),

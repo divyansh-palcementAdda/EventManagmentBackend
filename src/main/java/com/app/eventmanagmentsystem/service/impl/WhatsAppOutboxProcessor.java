@@ -1,5 +1,6 @@
 package com.app.eventmanagmentsystem.service.impl;
 
+import com.app.eventmanagmentsystem.config.BackgroundProcessingProperties;
 import com.app.eventmanagmentsystem.model.WhatsAppMessageLog;
 import com.app.eventmanagmentsystem.model.WhatsAppNotificationSettings;
 import com.app.eventmanagmentsystem.model.WhatsAppOutbox;
@@ -14,14 +15,21 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 
 @Slf4j
 @Service
@@ -38,13 +46,30 @@ public class WhatsAppOutboxProcessor {
     private final com.app.eventmanagmentsystem.repository.EventPassRepository eventPassRepository;
     private final com.app.eventmanagmentsystem.repository.EventDayRepository eventDayRepository;
 
+    @Autowired(required = false)
+    private PassImageWorkerService imageWorkerService;
+
+    @Autowired(required = false)
+    private BackgroundProcessingProperties workerProps;
+
+    @Autowired(required = false)
+    private WorkerMetricsService metricsService;
+
+    @Autowired(required = false)
+    private TransactionTemplate transactionTemplate;
+
+    @Autowired(required = false)
+    @Qualifier("whatsappWorkerExecutor")
+    private ThreadPoolTaskExecutor whatsappWorkerExecutor;
+
     private static final int BATCH_SIZE = 15;
     private static final Duration LEASE_DURATION = Duration.ofMinutes(2);
+    private final AtomicLong nextAllowedSendNs = new AtomicLong(0L);
 
     /**
-     * Scheduled processor running every 20 seconds.
-     * Note: processOutbox is intentionally NOT annotated with @Transactional
-     * so that external HTTP calls to Botsense do NOT hold open database transactions.
+     * Scheduled processor running on isolated scheduler pool.
+     * Claims records atomically in short DB transactions, then dispatches concurrently
+     * across bounded whatsappWorkerExecutor threads with zero DB locks held during HTTP calls.
      */
     @Scheduled(fixedDelayString = "${app.whatsapp.outbox.poll-delay-ms:20000}", initialDelayString = "${app.whatsapp.outbox.initial-delay-ms:20000}")
     public void processOutbox() {
@@ -58,25 +83,72 @@ public class WhatsAppOutboxProcessor {
         // 2. Recover expired PROCESSING leases (transition to UNKNOWN to prevent blind resend)
         recoverExpiredProcessingLeases();
 
-        // 3. Reconcile any UNKNOWN records that have been waiting
+        // 3. Reconcile bounded batch of UNKNOWN records outside DB transactions
         reconcileUnknownRecords();
 
-        // 4. Find candidate IDs ready for delivery: PENDING or RETRY_WAIT where nextRetryAt <= now
+        // 4. Find bounded candidate IDs ready for delivery
+        int batchSize = workerProps != null ? Math.max(1, workerProps.getWhatsapp().getBatchSize()) : BATCH_SIZE;
+        int leaseSec = workerProps != null ? Math.max(30, workerProps.getWhatsapp().getLeaseSeconds()) : (int) LEASE_DURATION.getSeconds();
         Instant now = Instant.now();
         List<UUID> candidateIds = outboxRepository.findCandidateIdsForDelivery(
                 List.of(WhatsAppOutboxStatus.PENDING, WhatsAppOutboxStatus.RETRY_WAIT),
                 now,
-                PageRequest.of(0, BATCH_SIZE)
+                PageRequest.of(0, batchSize)
         );
 
-        for (UUID id : candidateIds) {
-            // Atomic conditional update to claim the record with a lease
-            Instant leaseUntil = now.plus(LEASE_DURATION);
-            int claimed = claimRecordAtomically(id, leaseUntil, now);
+        if (candidateIds == null || candidateIds.isEmpty()) {
+            return;
+        }
 
+        List<UUID> claimedIds = new ArrayList<>(candidateIds.size());
+        for (UUID id : candidateIds) {
+            Instant claimNow = Instant.now();
+            Instant leaseUntil = claimNow.plusSeconds(leaseSec);
+            int claimed = claimRecordAtomically(id, leaseUntil, claimNow);
             if (claimed > 0) {
-                // Worker successfully claimed this record — process without holding DB lock
+                claimedIds.add(id);
+            }
+        }
+
+        if (claimedIds.isEmpty()) {
+            return;
+        }
+
+        if (whatsappWorkerExecutor != null && claimedIds.size() > 1) {
+            List<CompletableFuture<Void>> futures = new ArrayList<>(claimedIds.size());
+            for (UUID id : claimedIds) {
+                futures.add(CompletableFuture.runAsync(() -> {
+                    awaitRateLimitSlot();
+                    processClaimedItem(id, settings);
+                }, whatsappWorkerExecutor));
+            }
+            CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
+        } else {
+            for (UUID id : claimedIds) {
+                awaitRateLimitSlot();
                 processClaimedItem(id, settings);
+            }
+        }
+    }
+
+    private void awaitRateLimitSlot() {
+        long delayMs = workerProps != null ? workerProps.getWhatsapp().getRateLimitDelayMs() : 0L;
+        if (delayMs <= 0) return;
+        long delayNs = delayMs * 1_000_000L;
+        while (true) {
+            long nowNs = System.nanoTime();
+            long prev = nextAllowedSendNs.get();
+            long slotNs = Math.max(nowNs, prev + delayNs);
+            if (nextAllowedSendNs.compareAndSet(prev, slotNs)) {
+                long waitNs = slotNs - nowNs - delayNs;
+                if (waitNs > 1_000_000L) {
+                    try {
+                        Thread.sleep(waitNs / 1_000_000L);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return;
             }
         }
     }
@@ -122,47 +194,62 @@ public class WhatsAppOutboxProcessor {
      * Attempts to query provider or message log to determine whether the message was accepted.
      */
     public void reconcileUnknownRecords() {
-        List<WhatsAppOutbox> unknowns = outboxRepository.findByStatus(WhatsAppOutboxStatus.UNKNOWN);
+        int recBatch = workerProps != null ? Math.max(1, workerProps.getWhatsapp().getReconciliationBatchSize()) : 10;
+        List<WhatsAppOutbox> unknowns = outboxRepository.findByStatusLimited(
+                WhatsAppOutboxStatus.UNKNOWN, PageRequest.of(0, recBatch));
         for (WhatsAppOutbox item : unknowns) {
-            // Only reconcile if it has been UNKNOWN for at least 30 seconds
             if (item.getUnknownOutcomeAt() != null &&
                     Duration.between(item.getUnknownOutcomeAt(), Instant.now()).getSeconds() >= 30) {
                 if (item.getReconciliationAttempts() < 3) {
                     reconcileRecord(item);
                 } else if (item.getStatus() == WhatsAppOutboxStatus.UNKNOWN) {
-                    // Exhausted automated reconciliation attempts without confirmation -> Move to MANUAL_REVIEW
-                    item.setStatus(WhatsAppOutboxStatus.MANUAL_REVIEW);
-                    item.setReconciliationStatus("AMBIGUOUS");
-                    item.setUpdatedAt(Instant.now());
-                    outboxRepository.save(item);
+                    runInTx(() -> {
+                        WhatsAppOutbox fresh = outboxRepository.findById(item.getId()).orElse(item);
+                        fresh.setStatus(WhatsAppOutboxStatus.MANUAL_REVIEW);
+                        fresh.setReconciliationStatus("AMBIGUOUS");
+                        fresh.setUpdatedAt(Instant.now());
+                        outboxRepository.save(fresh);
+                        return null;
+                    });
                     log.warn("Outbox item {} to {} exhausted reconciliation attempts — moved to MANUAL_REVIEW",
-                            item.getId(), item.getRecipientMobile());
+                            item.getId(), BotsenseApiClient.maskPhone(item.getRecipientMobile()));
                 }
             }
         }
     }
 
     /**
-     * Reconciles a single UNKNOWN outbox record.
+     * Reconciles a single UNKNOWN outbox record WITHOUT holding a DB transaction open during Botsense HTTP calls.
      */
-    @Transactional
     public void reconcileRecord(WhatsAppOutbox item) {
-        item.setReconciliationAttempts(item.getReconciliationAttempts() + 1);
-        item.setUpdatedAt(Instant.now());
-
-        // 1. Check if message log already registered a successful delivery or webhook receipt
-        if (hasAlreadyBeenSent(item)) {
-            log.info("Reconciliation: Outbox item {} was confirmed delivered in message logs — marking SENT", item.getId());
-            item.setStatus(WhatsAppOutboxStatus.SENT);
-            item.setReconciliationStatus("ACCEPTED");
-            item.setLastError("Reconciliation confirmed delivery from audit logs");
+        UUID itemId = item.getId();
+        boolean confirmedLocally = Boolean.TRUE.equals(runInTx(() -> {
+            item.setReconciliationAttempts(item.getReconciliationAttempts() + 1);
+            item.setUpdatedAt(Instant.now());
+            if (hasAlreadyBeenSent(item)) {
+                log.info("Reconciliation: Outbox item {} was confirmed delivered in message logs — marking SENT", itemId);
+                item.setStatus(WhatsAppOutboxStatus.SENT);
+                item.setReconciliationStatus("ACCEPTED");
+                item.setLastError("Reconciliation confirmed delivery from audit logs");
+                outboxRepository.save(item);
+                return true;
+            }
             outboxRepository.save(item);
+            return false;
+        }));
+        if (confirmedLocally) {
             return;
         }
 
-        // 2. Query provider by message ID if available
-        if (item.getProviderMessageId() != null && !item.getProviderMessageId().isBlank()) {
-            Optional<Map<String, Object>> statusOpt = botsenseApiClient.checkMessageStatus(item.getProviderMessageId());
+        // External HTTP queries strictly OUTSIDE any DB transaction
+        Optional<Map<String, Object>> statusOpt = (item.getProviderMessageId() != null && !item.getProviderMessageId().isBlank())
+                ? botsenseApiClient.checkMessageStatus(item.getProviderMessageId())
+                : Optional.empty();
+        Optional<Map<String, Object>> recipientQueryOpt = statusOpt.isEmpty()
+                ? botsenseApiClient.checkMessageByRecipient(item.getRecipientMobile())
+                : Optional.empty();
+
+        runInTx(() -> {
             if (statusOpt.isPresent()) {
                 Map<String, Object> statusMap = statusOpt.get();
                 String provStatus = String.valueOf(statusMap.getOrDefault("status", "")).toUpperCase();
@@ -171,43 +258,50 @@ public class WhatsAppOutboxProcessor {
                     item.setReconciliationStatus("ACCEPTED");
                     item.setLastError("Reconciliation confirmed by provider status: " + provStatus);
                     outboxRepository.save(item);
-                    return;
+                    return null;
                 } else if ("FAILED".equals(provStatus)) {
                     item.setStatus(WhatsAppOutboxStatus.RETRY_WAIT);
                     item.setReconciliationStatus("NOT_ACCEPTED");
                     item.setNextRetryAt(calculateBackoff(item.getAttemptCount()));
                     item.setLastError("Provider confirmed failure: " + statusMap.get("error"));
                     outboxRepository.save(item);
-                    return;
+                    return null;
                 }
             }
-        }
 
-        // 3. Query provider by recipient mobile number
-        Optional<Map<String, Object>> recipientQueryOpt = botsenseApiClient.checkMessageByRecipient(item.getRecipientMobile());
-        if (recipientQueryOpt.isPresent()) {
-            Map<String, Object> queryMap = recipientQueryOpt.get();
-            Object dataObj = queryMap.get("data");
-            if (dataObj instanceof List && !((List<?>) dataObj).isEmpty()) {
-                log.info("Reconciliation: Provider confirmed message for {} — marking SENT", item.getRecipientMobile());
-                item.setStatus(WhatsAppOutboxStatus.SENT);
-                item.setReconciliationStatus("ACCEPTED");
-                item.setLastError("Reconciliation confirmed message in provider recipient history");
-                outboxRepository.save(item);
-                return;
+            if (recipientQueryOpt.isPresent()) {
+                Map<String, Object> queryMap = recipientQueryOpt.get();
+                Object dataObj = queryMap.get("data");
+                if (dataObj instanceof List && !((List<?>) dataObj).isEmpty()) {
+                    log.info("Reconciliation: Provider confirmed message for {} — marking SENT",
+                            BotsenseApiClient.maskPhone(item.getRecipientMobile()));
+                    item.setStatus(WhatsAppOutboxStatus.SENT);
+                    item.setReconciliationStatus("ACCEPTED");
+                    item.setLastError("Reconciliation confirmed message in provider recipient history");
+                    outboxRepository.save(item);
+                    return null;
+                }
             }
-        }
 
-        // 4. Inconclusive: If provider does not confirm, remain in UNKNOWN or MANUAL_REVIEW
-        if (item.getReconciliationAttempts() >= 3) {
-            item.setStatus(WhatsAppOutboxStatus.MANUAL_REVIEW);
-            item.setReconciliationStatus("AMBIGUOUS");
-            item.setLastError("Reconciliation inconclusive: provider query unsupported or returned no matching records. Admin review required.");
-            log.warn("Reconciliation inconclusive for item {} to {} — moved to MANUAL_REVIEW", item.getId(), item.getRecipientMobile());
-        } else {
-            item.setReconciliationStatus("UNRECONCILED");
+            if (item.getReconciliationAttempts() >= 3) {
+                item.setStatus(WhatsAppOutboxStatus.MANUAL_REVIEW);
+                item.setReconciliationStatus("AMBIGUOUS");
+                item.setLastError("Reconciliation inconclusive: provider query unsupported or returned no matching records. Admin review required.");
+                log.warn("Reconciliation inconclusive for item {} to {} — moved to MANUAL_REVIEW",
+                        item.getId(), BotsenseApiClient.maskPhone(item.getRecipientMobile()));
+            } else {
+                item.setReconciliationStatus("UNRECONCILED");
+            }
+            outboxRepository.save(item);
+            return null;
+        });
+    }
+
+    private <T> T runInTx(Supplier<T> work) {
+        if (transactionTemplate != null) {
+            return transactionTemplate.execute(tx -> work.get());
         }
-        outboxRepository.save(item);
+        return work.get();
     }
 
     /**
@@ -257,6 +351,7 @@ public class WhatsAppOutboxProcessor {
         item.setAttemptCount(item.getAttemptCount() + 1);
 
         DispatchDiagnostics diagnostics = new DispatchDiagnostics(item.getTemplateName());
+        long dispatchStartNs = System.nanoTime();
         try {
             Map<String, Object> payloadMap = Collections.emptyMap();
             if (item.getPayload() != null && !item.getPayload().isBlank()) {
@@ -268,11 +363,26 @@ public class WhatsAppOutboxProcessor {
             if (response != null && response.getError() == null) {
                 // Case A: Confirmed Successful HTTP response
                 handleSuccess(item, response);
+                if (metricsService != null) {
+                    metricsService.recordWhatsAppDispatch((System.nanoTime() - dispatchStartNs) / 1_000_000L,
+                            "ACCEPTED", item.getEvent() != null ? item.getEvent().getId() : null,
+                            item.getId(), parseUuidSafely(item.getReferenceId()));
+                }
             } else {
                 handleFailureResponse(item, response, null, diagnostics);
+                if (metricsService != null) {
+                    metricsService.recordWhatsAppDispatch((System.nanoTime() - dispatchStartNs) / 1_000_000L,
+                            item.getStatus().name(), item.getEvent() != null ? item.getEvent().getId() : null,
+                            item.getId(), parseUuidSafely(item.getReferenceId()));
+                }
             }
         } catch (Exception e) {
             handleFailureResponse(item, null, e, diagnostics);
+            if (metricsService != null) {
+                metricsService.recordWhatsAppDispatch((System.nanoTime() - dispatchStartNs) / 1_000_000L,
+                        item.getStatus().name(), item.getEvent() != null ? item.getEvent().getId() : null,
+                        item.getId(), parseUuidSafely(item.getReferenceId()));
+            }
         }
     }
 
@@ -509,10 +619,12 @@ public class WhatsAppOutboxProcessor {
                 throw new IllegalStateException("Invalid pass reference ID: " + item.getReferenceId());
             }
 
-            // Ensure the attendee-specific WhatsApp pass image is generated and saved on disk (forced refresh with activated attendee details)
+            // Reuse cached pass image if already generated; never regenerate PNG merely on retry
             byte[] generatedImageBytes;
             try {
-                generatedImageBytes = passImageService.getOrGenerateWhatsAppPassImage(passUuid, true);
+                generatedImageBytes = imageWorkerService != null
+                        ? imageWorkerService.getOrPrepareWhatsAppPassImage(passUuid, false)
+                        : passImageService.getOrGenerateWhatsAppPassImage(passUuid, false);
             } catch (RuntimeException imgEx) {
                 diag.imageGenerationFailed = true;
                 throw imgEx;

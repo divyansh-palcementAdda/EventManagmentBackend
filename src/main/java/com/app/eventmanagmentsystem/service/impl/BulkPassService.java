@@ -92,6 +92,9 @@ public class BulkPassService {
     private final EventPassCategoryRepository eventPassCategoryRepository;
     private final EventGoodiesRepository eventGoodiesRepository;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private PassImageService passImageService;
+
     @PreAuthorize("hasAuthority('PASS_VIEW')")
     @Transactional(readOnly = true)
     public PassStatsResponse getPassStats(UUID eventId) {
@@ -1206,6 +1209,10 @@ public class BulkPassService {
             pass.setStatus(PassStatus.ACTIVATED);
             pass.setActivatedAt(now);
             EventPass savedPass = passRepository.save(pass);
+
+            if (passImageService != null) {
+                passImageService.invalidateWhatsAppPassImage(savedPass.getId());
+            }
 
             // Enqueue transactional outbox email
             if (enqueueActivationEmail(savedPass, savedAttendee)) {

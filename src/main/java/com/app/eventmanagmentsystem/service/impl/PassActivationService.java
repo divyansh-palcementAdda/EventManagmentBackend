@@ -62,6 +62,9 @@ public class PassActivationService {
     private final WhatsAppNotificationService whatsAppNotificationService;
     private final WhatsAppSettingsService whatsAppSettingsService;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private PassImageService passImageService;
+
     private static final Pattern EMAIL_PATTERN = Pattern.compile("^[A-Za-z0-9+_.-]+@(.+)$");
 
     @Transactional(readOnly = true)
@@ -309,6 +312,11 @@ public class PassActivationService {
         // Save dynamic form answers if present
         if (request.getAnswers() != null && !request.getAnswers().isEmpty()) {
             formBuilderService.saveAttendeeAnswers(savedAttendee, savedPass, version, request.getAnswers());
+        }
+
+        // Invalidate any stale pre-activation pass image so workers generate once with attendee identity and reuse on retries
+        if (passImageService != null) {
+            passImageService.invalidateWhatsAppPassImage(savedPass.getId());
         }
 
         // Enqueue activation email

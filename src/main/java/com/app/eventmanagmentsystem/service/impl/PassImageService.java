@@ -171,7 +171,11 @@ public class PassImageService {
         Path tempTarget = target.resolveSibling(target.getFileName().toString() + ".tmp." + UUID.randomUUID());
         try {
             Files.write(tempTarget, imageBytes);
-            Files.move(tempTarget, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            try {
+                Files.move(tempTarget, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (IOException atomicEx) {
+                Files.move(tempTarget, target, StandardCopyOption.REPLACE_EXISTING);
+            }
             log.info("Saved WhatsApp pass image for pass {} at {} ({} bytes)", passId, target, imageBytes.length);
             return target.toString();
         } catch (IOException e) {
@@ -204,12 +208,18 @@ public class PassImageService {
     }
 
     /**
-     * Save binary bytes to passes directory and update pending WhatsApp outbox record
+     * Save binary bytes atomically to passes directory and update pending WhatsApp outbox record
      */
     public String savePassImage(UUID passId, byte[] imageBytes) {
         Path target = getPassImagePath(passId);
+        Path tempTarget = target.resolveSibling(target.getFileName().toString() + ".tmp." + UUID.randomUUID());
         try {
-            Files.write(target, imageBytes);
+            Files.write(tempTarget, imageBytes);
+            try {
+                Files.move(tempTarget, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (IOException atomicEx) {
+                Files.move(tempTarget, target, StandardCopyOption.REPLACE_EXISTING);
+            }
             log.info("Saved pass image for pass {} at {} ({} bytes)", passId, target, imageBytes.length);
 
             // Update outbox item payload if one is waiting
@@ -217,6 +227,7 @@ public class PassImageService {
 
             return target.toString();
         } catch (IOException e) {
+            try { Files.deleteIfExists(tempTarget); } catch (Exception ignored) {}
             log.error("Failed to save pass image for {}: {}", passId, e.getMessage());
             throw new RuntimeException("Could not write pass image: " + e.getMessage(), e);
         }

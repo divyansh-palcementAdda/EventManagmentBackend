@@ -31,6 +31,9 @@ public class WhatsAppWebhookController {
     private final WhatsAppMessageLogRepository logRepository;
     private final WhatsAppCampaignDeliveryRepository campaignDeliveryRepository;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.app.eventmanagmentsystem.service.impl.WorkerMetricsService metricsService;
+
     @Operation(summary = "Verify webhook subscription", description = "Meta/Botsense webhook verification handshake")
     @GetMapping
     public ResponseEntity<String> verifyWebhook(
@@ -122,6 +125,12 @@ public class WhatsAppWebhookController {
 
     private void updateOutboxAndLog(String messageId, String status, String recipientId, String errorCode, String errorMessage) {
         if (messageId == null || messageId.isBlank()) return;
+
+        if ("delivered".equals(status) || "read".equals(status)) {
+            if (metricsService != null) metricsService.recordWebhookDeliveryConfirmed();
+        } else if ("failed".equals(status)) {
+            if (metricsService != null) metricsService.recordWebhookFailureConfirmed();
+        }
 
         Optional<WhatsAppOutbox> outboxOpt = outboxRepository.findByProviderMessageId(messageId);
         if (outboxOpt.isPresent()) {

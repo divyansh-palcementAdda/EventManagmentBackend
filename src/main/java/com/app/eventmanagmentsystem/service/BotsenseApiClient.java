@@ -26,6 +26,14 @@ public class BotsenseApiClient {
 
     private final BotsenseProperties properties;
     private final ObjectMapper objectMapper;
+    private volatile RestTemplate sharedRestTemplate;
+    private volatile int cachedConnectTimeoutMs = -1;
+    private volatile int cachedReadTimeoutMs = -1;
+    private volatile List<BotsenseTemplateItem> cachedTemplates;
+    private volatile long cachedTemplatesExpiresAtMs = 0L;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.app.eventmanagmentsystem.config.BackgroundProcessingProperties workerProperties;
 
     @org.springframework.beans.factory.annotation.Autowired
     public BotsenseApiClient(BotsenseProperties properties, ObjectMapper objectMapper) {
@@ -42,10 +50,24 @@ public class BotsenseApiClient {
     }
 
     private RestTemplate getRestTemplate() {
-        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
-        factory.setConnectTimeout(properties.getConnectTimeoutMs());
-        factory.setReadTimeout(properties.getReadTimeoutMs());
-        return new RestTemplate(factory);
+        int conn = properties.getConnectTimeoutMs();
+        int read = properties.getReadTimeoutMs();
+        RestTemplate existing = sharedRestTemplate;
+        if (existing != null && cachedConnectTimeoutMs == conn && cachedReadTimeoutMs == read) {
+            return existing;
+        }
+        synchronized (this) {
+            if (sharedRestTemplate != null && cachedConnectTimeoutMs == conn && cachedReadTimeoutMs == read) {
+                return sharedRestTemplate;
+            }
+            SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
+            factory.setConnectTimeout(conn);
+            factory.setReadTimeout(read);
+            sharedRestTemplate = new RestTemplate(factory);
+            cachedConnectTimeoutMs = conn;
+            cachedReadTimeoutMs = read;
+            return sharedRestTemplate;
+        }
     }
 
     private HttpHeaders createHeaders() {
@@ -94,12 +116,20 @@ public class BotsenseApiClient {
     }
 
     /**
-     * GET /v1/templates
-     * Retrieves all approved WhatsApp templates.
+     * GET /v1/templates (with configurable short-TTL cache so high-throughput dispatches
+     * do not hit external /templates API on every message).
      */
     public List<BotsenseTemplateItem> listTemplates() {
         if (!isConfigured()) {
             return Collections.emptyList();
+        }
+        long ttlSec = workerProperties != null && workerProperties.getBotsense() != null
+                ? workerProperties.getBotsense().getTemplateCacheTtlSeconds()
+                : 120L;
+        long nowMs = System.currentTimeMillis();
+        List<BotsenseTemplateItem> cached = cachedTemplates;
+        if (ttlSec > 0 && cached != null && nowMs < cachedTemplatesExpiresAtMs) {
+            return cached;
         }
 
         String url = properties.getBaseUrl() + "/templates";
@@ -122,11 +152,20 @@ public class BotsenseApiClient {
                     templates.add(mapToTemplate(map));
                 }
             }
+            if (ttlSec > 0 && !templates.isEmpty()) {
+                this.cachedTemplates = Collections.unmodifiableList(templates);
+                this.cachedTemplatesExpiresAtMs = System.currentTimeMillis() + (ttlSec * 1000L);
+            }
             return templates;
         } catch (Exception e) {
             log.error("Botsense listTemplates error: {}", e.getMessage());
-            return Collections.emptyList();
+            return cached != null ? cached : Collections.emptyList();
         }
+    }
+
+    public void invalidateTemplateCache() {
+        this.cachedTemplates = null;
+        this.cachedTemplatesExpiresAtMs = 0L;
     }
 
     @SuppressWarnings("unchecked")

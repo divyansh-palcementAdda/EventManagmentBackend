@@ -19,8 +19,10 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -50,6 +52,8 @@ public class WhatsAppCampaignRetryService {
     private final BotsenseApiClient botsenseApiClient;
     private final WhatsAppCampaignAuditService auditService;
     private final ObjectMapper objectMapper;
+    private final TransactionTemplate transactionTemplate;
+    private final WorkerMetricsService metricsService;
 
     @Transactional
     public void recoverExpiredProcessingLeases() {
@@ -75,7 +79,8 @@ public class WhatsAppCampaignRetryService {
     }
 
     public void reconcileUnknownDeliveries() {
-        List<WhatsAppCampaignDelivery> unknowns = deliveryRepository.findByStatus(WhatsAppCampaignDeliveryStatus.UNKNOWN);
+        List<WhatsAppCampaignDelivery> unknowns = deliveryRepository.findByStatusLimited(
+                WhatsAppCampaignDeliveryStatus.UNKNOWN, PageRequest.of(0, 10));
         Instant now = Instant.now();
         for (WhatsAppCampaignDelivery d : unknowns) {
             if (d.getUnknownOutcomeAt() != null &&
@@ -88,114 +93,139 @@ public class WhatsAppCampaignRetryService {
         }
     }
 
-    @Transactional
     public Map<String, Object> inspectProviderMessageStatus(String providerMessageId) {
         String trimmedId = providerMessageId != null ? providerMessageId.trim() : "";
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("providerMessageId", trimmedId);
 
-        Optional<WhatsAppMessageLog> logOpt = !trimmedId.isEmpty()
-                ? messageLogRepository.findByProviderMessageId(trimmedId)
-                : Optional.empty();
-        Optional<WhatsAppCampaignDelivery> deliveryOpt = !trimmedId.isEmpty()
-                ? deliveryRepository.findByProviderMessageId(trimmedId)
-                : Optional.empty();
-
+        // External HTTP lookup runs OUTSIDE any DB transaction
         BotsenseApiClient.ProviderMessageInspection inspection = botsenseApiClient.inspectMessageStatus(trimmedId);
-        if (inspection != null) {
-            result.put("apiConfigured", inspection.apiConfigured());
-            result.put("providerHttpStatus", inspection.httpStatus());
-            result.put("providerStatus", inspection.providerStatus());
-            result.put("failureCode", inspection.failureCode());
-            result.put("failureReason", inspection.failureReason());
-            result.put("lookupError", inspection.lookupError());
-            result.put("rawProviderResponse", inspection.rawBody());
 
-            String ps = inspection.providerStatus();
-            if ("DELIVERED".equals(ps) || "READ".equals(ps)) {
-                result.put("deliveryState", "DELIVERED");
-                Instant now = Instant.now();
-                logOpt.ifPresent(msgLog -> {
-                    msgLog.setStatus("DELIVERED");
-                    if (msgLog.getDeliveredAt() == null) msgLog.setDeliveredAt(now);
-                    messageLogRepository.save(msgLog);
-                });
-                deliveryOpt.ifPresent(delivery -> {
-                    markConfirmedSentOrDelivered(delivery, trimmedId, true);
-                    deliveryRepository.save(delivery);
-                });
-            } else if ("FAILED".equals(ps) || "UNDELIVERED".equals(ps) || "REJECTED".equals(ps)) {
-                result.put("deliveryState", "FAILED");
-                Instant now = Instant.now();
-                logOpt.ifPresent(msgLog -> {
-                    msgLog.setStatus("FAILED");
-                    if (inspection.failureCode() != null) msgLog.setErrorCode(inspection.failureCode());
-                    if (inspection.failureReason() != null) msgLog.setErrorMessage(inspection.failureReason());
-                    if (msgLog.getFailedAt() == null) msgLog.setFailedAt(now);
-                    messageLogRepository.save(msgLog);
-                });
-                deliveryOpt.ifPresent(delivery -> {
-                    delivery.setStatus(WhatsAppCampaignDeliveryStatus.FAILED_PERMANENTLY);
-                    delivery.setReconciliationStatus("FAILED_CONFIRMED");
-                    if (inspection.failureCode() != null) delivery.setErrorCode(inspection.failureCode());
-                    if (inspection.failureReason() != null) delivery.setErrorMessage(inspection.failureReason());
-                    delivery.setUpdatedAt(now);
-                    appendAttemptHistory(delivery, "PROVIDER_INSPECT_FAILED", trimmedId,
-                            inspection.failureCode(), inspection.failureReason());
-                    deliveryRepository.save(delivery);
-                });
-            } else if ("SENT".equals(ps) || "ACCEPTED".equals(ps) || "QUEUED".equals(ps) || "PENDING".equals(ps)) {
-                result.put("deliveryState", "ACCEPTED_PENDING_DELIVERY");
+        return Objects.requireNonNull(transactionTemplate.execute(tx -> {
+            Optional<WhatsAppMessageLog> logOpt = !trimmedId.isEmpty()
+                    ? messageLogRepository.findByProviderMessageId(trimmedId)
+                    : Optional.empty();
+            Optional<WhatsAppCampaignDelivery> deliveryOpt = !trimmedId.isEmpty()
+                    ? deliveryRepository.findByProviderMessageId(trimmedId)
+                    : Optional.empty();
+
+            if (inspection != null) {
+                result.put("apiConfigured", inspection.apiConfigured());
+                result.put("providerHttpStatus", inspection.httpStatus());
+                result.put("providerStatus", inspection.providerStatus());
+                result.put("failureCode", inspection.failureCode());
+                result.put("failureReason", inspection.failureReason());
+                result.put("lookupError", inspection.lookupError());
+                result.put("rawProviderResponse", inspection.rawBody());
+
+                String ps = inspection.providerStatus();
+                if ("DELIVERED".equals(ps) || "READ".equals(ps)) {
+                    result.put("deliveryState", "DELIVERED");
+                    Instant now = Instant.now();
+                    logOpt.ifPresent(msgLog -> {
+                        msgLog.setStatus("DELIVERED");
+                        if (msgLog.getDeliveredAt() == null) msgLog.setDeliveredAt(now);
+                        messageLogRepository.save(msgLog);
+                    });
+                    deliveryOpt.ifPresent(delivery -> {
+                        markConfirmedSentOrDelivered(delivery, trimmedId, true);
+                        deliveryRepository.save(delivery);
+                    });
+                    metricsService.recordWebhookDeliveryConfirmed();
+                } else if ("FAILED".equals(ps) || "UNDELIVERED".equals(ps) || "REJECTED".equals(ps)) {
+                    result.put("deliveryState", "FAILED");
+                    Instant now = Instant.now();
+                    logOpt.ifPresent(msgLog -> {
+                        msgLog.setStatus("FAILED");
+                        if (inspection.failureCode() != null) msgLog.setErrorCode(inspection.failureCode());
+                        if (inspection.failureReason() != null) msgLog.setErrorMessage(inspection.failureReason());
+                        if (msgLog.getFailedAt() == null) msgLog.setFailedAt(now);
+                        messageLogRepository.save(msgLog);
+                    });
+                    deliveryOpt.ifPresent(delivery -> {
+                        delivery.setStatus(WhatsAppCampaignDeliveryStatus.FAILED_PERMANENTLY);
+                        delivery.setReconciliationStatus("FAILED_CONFIRMED");
+                        if (inspection.failureCode() != null) delivery.setErrorCode(inspection.failureCode());
+                        if (inspection.failureReason() != null) delivery.setErrorMessage(inspection.failureReason());
+                        delivery.setUpdatedAt(now);
+                        appendAttemptHistory(delivery, "PROVIDER_INSPECT_FAILED", trimmedId,
+                                inspection.failureCode(), inspection.failureReason());
+                        deliveryRepository.save(delivery);
+                    });
+                    metricsService.recordWebhookFailureConfirmed();
+                } else if ("SENT".equals(ps) || "ACCEPTED".equals(ps) || "QUEUED".equals(ps) || "PENDING".equals(ps)) {
+                    result.put("deliveryState", "ACCEPTED_PENDING_DELIVERY");
+                } else {
+                    result.put("deliveryState", "UNVERIFIED");
+                }
             } else {
+                result.put("apiConfigured", botsenseApiClient.isConfigured());
                 result.put("deliveryState", "UNVERIFIED");
             }
-        } else {
-            result.put("apiConfigured", botsenseApiClient.isConfigured());
-            result.put("deliveryState", "UNVERIFIED");
-        }
 
-        logOpt.ifPresent(msgLog -> {
-            result.put("localLogStatus", msgLog.getStatus());
-            result.put("localErrorCode", msgLog.getErrorCode());
-            result.put("localErrorMessage", msgLog.getErrorMessage());
-        });
-        deliveryOpt.ifPresent(delivery -> {
-            result.put("localDeliveryStatus", delivery.getStatus().name());
-            result.put("localReconciliationStatus", delivery.getReconciliationStatus());
-        });
-        return result;
+            logOpt.ifPresent(msgLog -> {
+                result.put("localLogStatus", msgLog.getStatus());
+                result.put("localErrorCode", msgLog.getErrorCode());
+                result.put("localErrorMessage", msgLog.getErrorMessage());
+            });
+            deliveryOpt.ifPresent(delivery -> {
+                result.put("localDeliveryStatus", delivery.getStatus().name());
+                result.put("localReconciliationStatus", delivery.getReconciliationStatus());
+            });
+            return result;
+        }));
     }
 
-    @Transactional
     public WhatsAppCampaignDelivery reconcileSingleDelivery(UUID deliveryId) {
-        WhatsAppCampaignDelivery d = deliveryRepository.findById(deliveryId).orElse(null);
-        if (d == null) return null;
+        record ReconcileSnapshot(String providerMsgId, String recipientMobile, String templateName) {}
+        ReconcileSnapshot snap = transactionTemplate.execute(tx -> {
+            WhatsAppCampaignDelivery d = deliveryRepository.findById(deliveryId).orElse(null);
+            if (d == null) return null;
+            d.setReconciliationAttempts(d.getReconciliationAttempts() + 1);
+            d.setUpdatedAt(Instant.now());
+            deliveryRepository.save(d);
+            return new ReconcileSnapshot(d.getProviderMessageId(), d.getRecipientMobile(), d.getTemplateName());
+        });
+        if (snap == null) return null;
 
-        Instant now = Instant.now();
-        // NOTE: Reconciliation NEVER increments dayAttemptCount or totalAttemptCount
-        d.setReconciliationAttempts(d.getReconciliationAttempts() + 1);
-        d.setUpdatedAt(now);
-
-        // 1. Check webhook-confirmed or local message logs matching this pass/template after lastDispatchAt
-        if (d.getProviderMessageId() != null && !d.getProviderMessageId().isBlank()) {
-            Optional<WhatsAppMessageLog> logMatch = messageLogRepository.findByProviderMessageId(d.getProviderMessageId());
-            if (logMatch.isPresent()) {
-                String logStatus = logMatch.get().getStatus();
-                if ("DELIVERED".equalsIgnoreCase(logStatus) || "SENT".equalsIgnoreCase(logStatus)) {
-                    markConfirmedSentOrDelivered(d, d.getProviderMessageId(), "DELIVERED".equalsIgnoreCase(logStatus));
-                    return deliveryRepository.save(d);
+        // 1. Check local message logs first (short read tx)
+        if (snap.providerMsgId() != null && !snap.providerMsgId().isBlank()) {
+            Optional<WhatsAppCampaignDelivery> resolvedFromLog = transactionTemplate.execute(tx -> {
+                Optional<WhatsAppMessageLog> logMatch = messageLogRepository.findByProviderMessageId(snap.providerMsgId());
+                if (logMatch.isPresent()) {
+                    String logStatus = logMatch.get().getStatus();
+                    if ("DELIVERED".equalsIgnoreCase(logStatus) || "SENT".equalsIgnoreCase(logStatus)) {
+                        WhatsAppCampaignDelivery d = deliveryRepository.findById(deliveryId).orElse(null);
+                        if (d != null) {
+                            markConfirmedSentOrDelivered(d, snap.providerMsgId(), "DELIVERED".equalsIgnoreCase(logStatus));
+                            return Optional.of(deliveryRepository.save(d));
+                        }
+                    }
                 }
+                return Optional.empty();
+            });
+            if (resolvedFromLog != null && resolvedFromLog.isPresent()) {
+                return resolvedFromLog.get();
             }
         }
 
-        // 2. Query Botsense by providerMessageId if available
-        if (d.getProviderMessageId() != null && !d.getProviderMessageId().isBlank()) {
-            Optional<Map<String, Object>> statusOpt = botsenseApiClient.checkMessageStatus(d.getProviderMessageId());
+        // 2 & 3. Query Botsense OUTSIDE any DB transaction
+        Optional<Map<String, Object>> statusOpt = (snap.providerMsgId() != null && !snap.providerMsgId().isBlank())
+                ? botsenseApiClient.checkMessageStatus(snap.providerMsgId())
+                : Optional.empty();
+        Optional<Map<String, Object>> recOpt = statusOpt.isEmpty()
+                ? botsenseApiClient.checkMessageByRecipient(snap.recipientMobile())
+                : Optional.empty();
+
+        return transactionTemplate.execute(tx -> {
+            WhatsAppCampaignDelivery d = deliveryRepository.findById(deliveryId).orElse(null);
+            if (d == null) return null;
+
             if (statusOpt.isPresent()) {
                 Map<String, Object> body = statusOpt.get();
                 String provStatus = String.valueOf(body.getOrDefault("status", "")).trim().toUpperCase();
                 if ("SENT".equals(provStatus) || "DELIVERED".equals(provStatus) || "READ".equals(provStatus)) {
-                    markConfirmedSentOrDelivered(d, d.getProviderMessageId(), !"SENT".equals(provStatus));
+                    markConfirmedSentOrDelivered(d, snap.providerMsgId(), !"SENT".equals(provStatus));
                     return deliveryRepository.save(d);
                 } else if ("FAILED".equals(provStatus)) {
                     d.setReconciliationStatus("CONFIRMED_NOT_ACCEPTED");
@@ -204,36 +234,34 @@ public class WhatsAppCampaignRetryService {
                     return d;
                 }
             }
-        }
 
-        // 3. Query Botsense history by recipient mobile, matching template name cleanly
-        Optional<Map<String, Object>> recOpt = botsenseApiClient.checkMessageByRecipient(d.getRecipientMobile());
-        if (recOpt.isPresent() && recOpt.get().get("data") instanceof List<?> list && !list.isEmpty()) {
-            for (Object entry : list) {
-                if (entry instanceof Map<?, ?> m) {
-                    Object tplObj = m.get("template_name") != null ? m.get("template_name") : m.get("templateName");
-                    if (tplObj == null || d.getTemplateName().equalsIgnoreCase(tplObj.toString())) {
-                        String msgId = m.get("id") != null ? m.get("id").toString() : d.getProviderMessageId();
-                        String st = m.get("status") != null ? m.get("status").toString().toUpperCase() : "SENT";
-                        if ("FAILED".equals(st)) {
-                            d.setReconciliationStatus("CONFIRMED_NOT_ACCEPTED");
-                            handleRetryOrDefer(d, "RECIPIENT_HISTORY_FAILED", "Confirmed failed in Botsense history", false);
-                            return d;
+            if (recOpt.isPresent() && recOpt.get().get("data") instanceof List<?> list && !list.isEmpty()) {
+                for (Object entry : list) {
+                    if (entry instanceof Map<?, ?> m) {
+                        Object tplObj = m.get("template_name") != null ? m.get("template_name") : m.get("templateName");
+                        if (tplObj == null || snap.templateName().equalsIgnoreCase(tplObj.toString())) {
+                            String msgId = m.get("id") != null ? m.get("id").toString() : snap.providerMsgId();
+                            String st = m.get("status") != null ? m.get("status").toString().toUpperCase() : "SENT";
+                            if ("FAILED".equals(st)) {
+                                d.setReconciliationStatus("CONFIRMED_NOT_ACCEPTED");
+                                handleRetryOrDefer(d, "RECIPIENT_HISTORY_FAILED", "Confirmed failed in Botsense history", false);
+                                return d;
+                            }
+                            markConfirmedSentOrDelivered(d, msgId, "DELIVERED".equals(st) || "READ".equals(st));
+                            return deliveryRepository.save(d);
                         }
-                        markConfirmedSentOrDelivered(d, msgId, "DELIVERED".equals(st) || "READ".equals(st));
-                        return deliveryRepository.save(d);
                     }
                 }
             }
-        }
 
-        d.setReconciliationStatus(d.getReconciliationAttempts() >= MAX_RECONCILIATION_ATTEMPTS
-                ? "AMBIGUOUS"
-                : "UNRECONCILED");
-        d.setErrorMessage("Delivery outcome remains ambiguous after reconciliation check #" + d.getReconciliationAttempts()
-                + ". Held in UNKNOWN to avoid duplicate send.");
-        appendAttemptHistory(d, "RECONCILE_" + d.getReconciliationStatus(), d.getProviderMessageId(), d.getErrorCode(), d.getErrorMessage());
-        return deliveryRepository.save(d);
+            d.setReconciliationStatus(d.getReconciliationAttempts() >= MAX_RECONCILIATION_ATTEMPTS
+                    ? "AMBIGUOUS"
+                    : "UNRECONCILED");
+            d.setErrorMessage("Delivery outcome remains ambiguous after reconciliation check #" + d.getReconciliationAttempts()
+                    + ". Held in UNKNOWN to avoid duplicate send.");
+            appendAttemptHistory(d, "RECONCILE_" + d.getReconciliationStatus(), d.getProviderMessageId(), d.getErrorCode(), d.getErrorMessage());
+            return deliveryRepository.save(d);
+        });
     }
 
     private void markConfirmedSentOrDelivered(WhatsAppCampaignDelivery d, String msgId, boolean delivered) {

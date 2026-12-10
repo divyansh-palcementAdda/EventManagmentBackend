@@ -330,7 +330,7 @@ public class WhatsAppNotificationService {
         if ("IMAGE".equals(effectiveHeaderType) || "MEDIA".equals(effectiveHeaderType)) {
             String imageLink = request.getHeaderValue() != null ? request.getHeaderValue().trim() : "";
             if (imageLink.isBlank() && resolvedPassId != null) {
-                byte[] generatedImageBytes = passImageService.getOrGenerateWhatsAppPassImage(resolvedPassId, true);
+                byte[] generatedImageBytes = passImageService.getOrGenerateWhatsAppPassImage(resolvedPassId, false);
                 if (generatedImageBytes == null || generatedImageBytes.length == 0) {
                     throw new InvalidRequestException("Failed to generate WhatsApp pass image for pass: " + resolvedPassId);
                 }

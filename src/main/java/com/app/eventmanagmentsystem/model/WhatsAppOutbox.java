@@ -12,6 +12,7 @@ import java.util.UUID;
 @Entity
 @Table(name = "whatsapp_outbox", indexes = {
         @Index(name = "idx_wo_status_retry", columnList = "status, next_retry_at"),
+        @Index(name = "idx_wo_status_next_created", columnList = "status, next_retry_at, created_at"),
         @Index(name = "idx_wo_status_lease", columnList = "status, processing_lease_until"),
         @Index(name = "idx_wo_reference", columnList = "reference_id, notification_type"),
         @Index(name = "idx_wo_provider_msg", columnList = "provider_message_id")

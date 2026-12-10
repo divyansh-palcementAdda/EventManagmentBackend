@@ -13,7 +13,8 @@ import java.util.UUID;
 @Table(name = "whatsapp_event_schedules", uniqueConstraints = {
         @UniqueConstraint(name = "uq_wes_event_type", columnNames = {"event_id", "campaign_type"})
 }, indexes = {
-        @Index(name = "idx_wes_enabled", columnList = "enabled, next_execution_at")
+        @Index(name = "idx_wes_enabled", columnList = "enabled, next_execution_at"),
+        @Index(name = "idx_wes_lease", columnList = "enabled, processing_lease_until")
 })
 @Getter
 @Setter
@@ -76,6 +77,16 @@ public class WhatsAppEventSchedule {
 
     @Column(name = "last_validation_error", length = 500)
     private String lastValidationError;
+
+    @Column(name = "processing_lease_until")
+    private Instant processingLeaseUntil;
+
+    @Column(name = "last_processed_sequence")
+    private Long lastProcessedSequence;
+
+    @Column(name = "eligible_recipients_count", nullable = false)
+    @Builder.Default
+    private int eligibleRecipientsCount = 0;
 
     @Column(name = "updated_by", length = 150)
     private String updatedBy;

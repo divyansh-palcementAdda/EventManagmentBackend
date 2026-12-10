@@ -89,6 +89,28 @@ public interface EventPassRepository extends JpaRepository<EventPass, UUID>, Jpa
     @Query("SELECT COUNT(p) FROM EventPass p WHERE p.event.id = :eventId AND p.status = :status")
     long countByEventIdAndStatus(@Param("eventId") UUID eventId, @Param("status") PassStatus status);
 
+    long countByStatus(PassStatus status);
+
+    /**
+     * Keyset-paginated projection returning only columns needed for campaign eligibility & scheduling.
+     * Eliminates unbounded heap loads and N+1 attendee fetches.
+     * Columns: [0]=passId, [1]=sequenceNumber, [2]=passNumber, [3]=attendeeId, [4]=fullName, [5]=mobileNumber, [6]=registrationStatus
+     */
+    @Query("SELECT p.id, COALESCE(p.sequenceNumber, -1L), p.passNumber, a.id, a.fullName, a.mobileNumber, a.registrationStatus " +
+           "FROM EventPass p " +
+           "JOIN p.attendee a " +
+           "WHERE p.event.id = :eventId AND p.status = :status " +
+           "AND (:afterSeq IS NULL " +
+           "     OR COALESCE(p.sequenceNumber, -1L) > :afterSeq " +
+           "     OR (COALESCE(p.sequenceNumber, -1L) = :afterSeq AND p.id > :afterId)) " +
+           "ORDER BY COALESCE(p.sequenceNumber, -1L) ASC, p.id ASC")
+    List<Object[]> findEligibilityBatchAfterSequence(
+            @Param("eventId") UUID eventId,
+            @Param("status") PassStatus status,
+            @Param("afterSeq") Long afterSeq,
+            @Param("afterId") UUID afterId,
+            Pageable pageable);
+
     @Query("SELECT UPPER(p.category), p.status, COUNT(p) FROM EventPass p WHERE p.event.id = :eventId GROUP BY UPPER(p.category), p.status")
     List<Object[]> countByEventIdGroupByCategoryAndStatus(@Param("eventId") UUID eventId);
 

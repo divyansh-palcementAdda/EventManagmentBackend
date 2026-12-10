@@ -44,6 +44,7 @@ public class PassController {
         private final BulkPassService bulkPassService;
         private final PassValidityService passValidityService;
         private final com.app.eventmanagmentsystem.service.impl.PassImageService passImageService;
+        private final com.app.eventmanagmentsystem.service.impl.PassImageWorkerService passImageWorkerService;
         private final com.app.eventmanagmentsystem.repository.EventPassRepository eventPassRepository;
         private final com.app.eventmanagmentsystem.repository.CheckInRepository checkInRepository;
         private final com.app.eventmanagmentsystem.service.impl.CertificateGenerationService certificateGenerationService;
@@ -124,7 +125,7 @@ public class PassController {
         @GetMapping(value = "/{passId}/pass-image", produces = MediaType.IMAGE_PNG_VALUE)
         public ResponseEntity<byte[]> getPassImage(
                         @Parameter(description = "Pass UUID") @PathVariable UUID passId) {
-                byte[] imageBytes = passImageService.getOrGeneratePassImage(passId);
+                byte[] imageBytes = passImageWorkerService.getOrPreparePassImage(passId, false);
                 if (imageBytes == null || imageBytes.length == 0) {
                         return ResponseEntity.notFound().build();
                 }
@@ -141,7 +142,7 @@ public class PassController {
         @GetMapping(value = "/{passId}/whatsapp-pass-image", produces = MediaType.IMAGE_PNG_VALUE)
         public ResponseEntity<byte[]> getWhatsAppPassImage(
                         @Parameter(description = "Pass UUID") @PathVariable UUID passId) {
-                byte[] imageBytes = passImageService.getOrGenerateWhatsAppPassImage(passId);
+                byte[] imageBytes = passImageWorkerService.getOrPrepareWhatsAppPassImage(passId, false);
                 if (imageBytes == null || imageBytes.length == 0) {
                         return ResponseEntity.notFound().build();
                 }

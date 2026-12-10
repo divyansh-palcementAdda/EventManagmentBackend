@@ -29,6 +29,8 @@ import java.util.UUID;
         @Index(name = "idx_ep_status", columnList = "status"),
         @Index(name = "idx_ep_attendee", columnList = "attendee_id"),
         @Index(name = "idx_ep_event_sequence", columnList = "event_id, sequence_number"),
+        @Index(name = "idx_ep_event_status_seq", columnList = "event_id, status, sequence_number"),
+        @Index(name = "idx_ep_status_id", columnList = "status, id"),
         @Index(name = "idx_ep_allotment", columnList = "allotment_id")
 })
 @Getter

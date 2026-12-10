@@ -1,5 +1,6 @@
 package com.app.eventmanagmentsystem.service.impl;
 
+import com.app.eventmanagmentsystem.config.BackgroundProcessingProperties;
 import com.app.eventmanagmentsystem.exceptions.InvalidRequestException;
 import com.app.eventmanagmentsystem.exceptions.ResourceNotFoundException;
 import com.app.eventmanagmentsystem.model.*;
@@ -13,12 +14,19 @@ import jakarta.persistence.criteria.JoinType;
 import jakarta.persistence.criteria.Predicate;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
 import org.springframework.data.jpa.domain.Specification;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.*;
 import java.util.*;
@@ -39,6 +47,12 @@ public class WhatsAppCampaignService {
     private final EventEligibilityService eligibilityService;
     private final WhatsAppCampaignAuditService auditService;
     private final ObjectMapper objectMapper;
+    private final TransactionTemplate transactionTemplate;
+    private final BackgroundProcessingProperties workerProps;
+    private final WorkerMetricsService metricsService;
+
+    @Qualifier("campaignPlannerExecutor")
+    private final ThreadPoolTaskExecutor campaignPlannerExecutor;
 
     // =========================================================================
     // 1. EVENT-LEVEL AUTOMATED SCHEDULE MANAGEMENT
@@ -171,110 +185,303 @@ public class WhatsAppCampaignService {
                 "campaignType=" + saved.getCampaignType() + " time=" + saved.getScheduledTime() + " tz=" + saved.getTimezone()
         );
 
-        // If newly enabled, immediately compute and enqueue due/upcoming recipient schedules
+        // If newly enabled, trigger bounded asynchronous eligibility planning AFTER commit (never block HTTP thread)
         if (saved.isEnabled()) {
-            scheduleAutomatedCampaign(saved.getId());
+            triggerAsyncScheduleEvaluationAfterCommit(saved.getId());
         }
 
         return toScheduleResponse(scheduleRepository.findById(saved.getId()).orElse(saved), event);
     }
 
+    public void triggerAsyncScheduleEvaluation(UUID scheduleId) {
+        if (scheduleId == null) return;
+        try {
+            campaignPlannerExecutor.execute(() -> {
+                try {
+                    scheduleAutomatedCampaign(scheduleId);
+                } catch (Exception ex) {
+                    log.error("Async campaign schedule evaluation failed for {}: {}", scheduleId, ex.getMessage(), ex);
+                }
+            });
+        } catch (Exception ex) {
+            log.warn("Could not enqueue async schedule evaluation for {}: {}", scheduleId, ex.getMessage());
+        }
+    }
+
+    private void triggerAsyncScheduleEvaluationAfterCommit(UUID scheduleId) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    triggerAsyncScheduleEvaluation(scheduleId);
+                }
+            });
+        } else {
+            triggerAsyncScheduleEvaluation(scheduleId);
+        }
+    }
+
+    private void triggerAsyncBulkExpansionAfterCommit(UUID campaignId) {
+        Runnable job = () -> {
+            try {
+                expandPendingBulkCampaign(campaignId);
+            } catch (Exception ex) {
+                log.error("Async bulk campaign expansion failed for {}: {}", campaignId, ex.getMessage(), ex);
+            }
+        };
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    campaignPlannerExecutor.execute(job);
+                }
+            });
+        } else {
+            campaignPlannerExecutor.execute(job);
+        }
+    }
+
     /**
-     * Evaluates all activated passes for the schedule's event and creates durable
-     * recipient delivery jobs anchored at each attendee's FIRST eligible event day.
+     * Evaluates activated passes for the schedule's event using keyset pagination,
+     * short per-batch transactions, batch valid-day lookups, batch dedup-key checks,
+     * and atomic schedule lease locking to prevent concurrent re-execution.
      */
-    @Transactional
     public int scheduleAutomatedCampaign(UUID scheduleId) {
-        WhatsAppEventSchedule schedule = scheduleRepository.findById(scheduleId).orElse(null);
-        if (schedule == null || !schedule.isEnabled()) {
+        long startNs = System.nanoTime();
+        Instant claimTime = Instant.now();
+        int leaseSec = workerProps != null ? Math.max(30, workerProps.getCampaign().getScheduleLeaseSeconds()) : 180;
+        Instant leaseUntil = claimTime.plusSeconds(leaseSec);
+
+        int claimed = scheduleRepository.claimScheduleAtomically(scheduleId, leaseUntil, claimTime);
+        if (claimed == 0) {
             return 0;
         }
-
-        Event event = schedule.getEvent();
-        if (event == null || event.getStatus() == EventStatus.CANCELLED) {
-            return 0;
-        }
-
-        List<EventDay> allDays = eventDayRepository.findByEventIdOrderByDayNumberAsc(event.getId());
-        if (allDays.isEmpty()) {
-            schedule.setLastExecutionStatus("NO_EVENT_DAYS");
-            schedule.setLastValidationError("Event has no event_days configured.");
-            scheduleRepository.save(schedule);
-            return 0;
-        }
-
-        ZoneId zone = eligibilityService.resolveEventZone(event, schedule.getTimezone());
-        List<EventPass> activatedPasses = passRepository.findByEventIdAndStatusOrderBySequenceNumberAsc(
-                event.getId(), PassStatus.ACTIVATED);
 
         int scheduledCount = 0;
-        Instant now = Instant.now();
+        int totalEligibleSeen = 0;
+        UUID eventIdForMetrics = null;
+        try {
+            record ScheduleInitData(
+                    UUID eventId,
+                    Event event,
+                    List<EventDay> allDays,
+                    ZoneId zone,
+                    WhatsAppCampaignType campaignType,
+                    LocalTime scheduledTime,
+                    String templateName,
+                    String templateLanguage,
+                    int maxAttempts,
+                    boolean fallbackNextEligibleDay
+            ) {}
 
-        for (EventPass pass : activatedPasses) {
-            EventEligibilityService.EligibilitySummary summary = eligibilityService.evaluatePassEligibility(pass, allDays);
-            auditService.logEvent("RECIPIENT_ELIGIBILITY_CHECKED", event.getId(), null, null,
-                    pass.getAttendee() != null ? pass.getAttendee().getId() : null, pass.getId(),
-                    schedule.getTemplateName(),
-                    summary.getFirstEligibleDay() != null ? summary.getFirstEligibleDay().getEventDate() : null,
-                    0, null, null,
-                    pass.getAttendee() != null ? pass.getAttendee().getMobileNumber() : null,
-                    null,
-                    summary.isEligible() ? "ELIGIBLE" : "SKIPPED",
-                    summary.isEligible() ? summary.getFormattedEligibleDates() : summary.getIneligibilityReason());
+            ScheduleInitData init = transactionTemplate.execute(tx -> {
+                WhatsAppEventSchedule schedule = scheduleRepository.findById(scheduleId).orElse(null);
+                if (schedule == null || !schedule.isEnabled()) {
+                    return null;
+                }
+                Event event = schedule.getEvent();
+                if (event == null || event.getStatus() == EventStatus.CANCELLED) {
+                    return null;
+                }
+                List<EventDay> allDays = eventDayRepository.findByEventIdOrderByDayNumberAsc(event.getId());
+                if (allDays.isEmpty()) {
+                    schedule.setLastExecutionStatus("NO_EVENT_DAYS");
+                    schedule.setLastValidationError("Event has no event_days configured.");
+                    scheduleRepository.save(schedule);
+                    return null;
+                }
+                ZoneId zone = eligibilityService.resolveEventZone(event, schedule.getTimezone());
+                return new ScheduleInitData(
+                        event.getId(),
+                        event,
+                        allDays,
+                        zone,
+                        schedule.getCampaignType(),
+                        schedule.getScheduledTime(),
+                        schedule.getTemplateName(),
+                        schedule.getTemplateLanguage(),
+                        schedule.getMaxAttempts(),
+                        schedule.isFallbackNextEligibleDay()
+                );
+            });
 
-            if (!summary.isEligible() || summary.getFirstEligibleDay() == null) {
-                continue;
+            if (init == null) {
+                return 0;
+            }
+            eventIdForMetrics = init.eventId();
+
+            int batchSize = workerProps != null ? Math.max(20, workerProps.getCampaign().getAttendeeBatchSize()) : 200;
+            Long cursorSeq = null;
+            UUID cursorPassId = null;
+
+            while (true) {
+                final Long afterSeq = cursorSeq;
+                final UUID afterId = cursorPassId;
+
+                long queryStartNs = System.nanoTime();
+                List<Object[]> rows = transactionTemplate.execute(tx ->
+                        passRepository.findEligibilityBatchAfterSequence(
+                                init.eventId(),
+                                PassStatus.ACTIVATED,
+                                afterSeq,
+                                afterId,
+                                PageRequest.of(0, batchSize)));
+                long queryMs = (System.nanoTime() - queryStartNs) / 1_000_000L;
+                metricsService.recordEligibilityQueryDuration(queryMs, init.eventId(), rows != null ? rows.size() : 0);
+
+                if (rows == null || rows.isEmpty()) {
+                    break;
+                }
+
+                // Batch-load validDays and existing dedupKeys in at most 2 queries per 200 passes (zero N+1)
+                List<UUID> passIds = new ArrayList<>(rows.size());
+                List<String> candidateDedupKeys = new ArrayList<>(rows.size());
+                for (Object[] row : rows) {
+                    UUID passId = (UUID) row[0];
+                    UUID attendeeId = (UUID) row[3];
+                    passIds.add(passId);
+                    candidateDedupKeys.add("AUTO:" + init.eventId() + ":" + attendeeId + ":" + init.campaignType().name());
+                }
+
+                Map<UUID, Set<UUID>> validDayMap = new HashMap<>();
+                Set<String> existingDedupKeys = new HashSet<>();
+                transactionTemplate.executeWithoutResult(tx -> {
+                    for (Object[] m : passRepository.findValidDayMappingsByPassIds(passIds)) {
+                        validDayMap.computeIfAbsent((UUID) m[0], k -> new HashSet<>()).add((UUID) m[1]);
+                    }
+                    existingDedupKeys.addAll(deliveryRepository.findExistingDedupKeys(candidateDedupKeys));
+                });
+
+                List<WhatsAppCampaignDelivery> batchToInsert = new ArrayList<>();
+                Set<String> seenInBatch = new HashSet<>();
+                Long lastSeqInBatch = cursorSeq;
+                UUID lastPassIdInBatch = cursorPassId;
+
+                for (Object[] row : rows) {
+                    UUID passId = (UUID) row[0];
+                    long seqNum = row[1] != null ? ((Number) row[1]).longValue() : -1L;
+                    UUID attendeeId = (UUID) row[3];
+                    String fullName = (String) row[4];
+                    String mobile = (String) row[5];
+                    RegistrationStatus regStatus = (RegistrationStatus) row[6];
+
+                    lastSeqInBatch = seqNum;
+                    lastPassIdInBatch = passId;
+
+                    Set<UUID> passDayIds = validDayMap.getOrDefault(passId, Collections.emptySet());
+                    EventEligibilityService.EligibilitySummary summary =
+                            eligibilityService.evaluatePassProjectionEligibility(
+                                    init.event(), regStatus, mobile, passDayIds, init.allDays());
+
+                    if (!summary.isEligible() || summary.getFirstEligibleDay() == null) {
+                        continue;
+                    }
+                    totalEligibleSeen++;
+
+                    String dedupKey = "AUTO:" + init.eventId() + ":" + attendeeId + ":" + init.campaignType().name();
+                    if (existingDedupKeys.contains(dedupKey) || !seenInBatch.add(dedupKey)) {
+                        continue;
+                    }
+
+                    EventDay firstDay = summary.getFirstEligibleDay();
+                    EventDay nextDay = eligibilityService.findNextEligibleDayAfter(summary.getEligibleDays(), firstDay.getEventDate())
+                            .orElse(null);
+                    Instant targetInstant = eligibilityService.computeScheduledInstant(firstDay.getEventDate(), init.scheduledTime(), init.zone());
+
+                    batchToInsert.add(WhatsAppCampaignDelivery.builder()
+                            .eventId(init.eventId())
+                            .attendeeId(attendeeId)
+                            .passId(passId)
+                            .campaignType(init.campaignType())
+                            .dedupKey(dedupKey)
+                            .recipientMobile(summary.getFormattedMobile())
+                            .recipientName(fullName)
+                            .templateName(init.templateName())
+                            .templateLanguage(init.templateLanguage())
+                            .targetEventDayId(firstDay.getId())
+                            .targetDate(firstDay.getEventDate())
+                            .nextFallbackDayId(nextDay != null ? nextDay.getId() : null)
+                            .nextFallbackDate(nextDay != null ? nextDay.getEventDate() : null)
+                            .scheduledAt(targetInstant)
+                            .maxAttemptsPerDay(init.maxAttempts())
+                            .fallbackEnabled(init.fallbackNextEligibleDay())
+                            .status(WhatsAppCampaignDeliveryStatus.SCHEDULED)
+                            .build());
+                }
+
+                if (!batchToInsert.isEmpty()) {
+                    List<WhatsAppCampaignDelivery> savedBatch = saveDeliveriesSafelyInTx(batchToInsert);
+                    scheduledCount += savedBatch.size();
+                    for (WhatsAppCampaignDelivery saved : savedBatch) {
+                        auditService.logEvent("CAMPAIGN_JOB_SCHEDULED", init.eventId(), null, saved.getId(),
+                                saved.getAttendeeId(), saved.getPassId(), saved.getTemplateName(), saved.getTargetDate(),
+                                0, null, null, saved.getRecipientMobile(), null, "SCHEDULED",
+                                "scheduledAt=" + saved.getScheduledAt());
+                    }
+                }
+
+                cursorSeq = lastSeqInBatch;
+                cursorPassId = lastPassIdInBatch;
+                final Long checkpointSeq = cursorSeq;
+                transactionTemplate.executeWithoutResult(tx -> {
+                    WhatsAppEventSchedule s = scheduleRepository.findById(scheduleId).orElse(null);
+                    if (s != null) {
+                        s.setLastProcessedSequence(checkpointSeq);
+                        s.setProcessingLeaseUntil(Instant.now().plusSeconds(leaseSec));
+                        scheduleRepository.save(s);
+                    }
+                });
+
+                if (rows.size() < batchSize) {
+                    break;
+                }
             }
 
-            UUID attendeeId = pass.getAttendee().getId();
-            String dedupKey = "AUTO:" + event.getId() + ":" + attendeeId + ":" + schedule.getCampaignType().name();
-            if (deliveryRepository.existsByDedupKey(dedupKey)) {
-                continue;
-            }
+            final int finalScheduled = scheduledCount;
+            final int finalEligible = totalEligibleSeen;
+            transactionTemplate.executeWithoutResult(tx -> {
+                Instant finishTime = Instant.now();
+                WhatsAppEventSchedule s = scheduleRepository.findById(scheduleId).orElse(null);
+                if (s != null) {
+                    s.setLastExecutedAt(finishTime);
+                    s.setLastExecutionStatus("OK (" + finalScheduled + " newly scheduled)");
+                    s.setEligibleRecipientsCount(finalEligible);
+                    s.setNextExecutionAt(computeNextEventScheduleInstant(init.allDays(), init.scheduledTime(), init.zone()));
+                    s.setProcessingLeaseUntil(null);
+                    s.setUpdatedAt(finishTime);
+                    scheduleRepository.save(s);
+                }
+            });
 
-            EventDay firstDay = summary.getFirstEligibleDay();
-            EventDay nextDay = eligibilityService.findNextEligibleDayAfter(summary.getEligibleDays(), firstDay.getEventDate())
-                    .orElse(null);
-            Instant targetInstant = eligibilityService.computeScheduledInstant(firstDay.getEventDate(), schedule.getScheduledTime(), zone);
-
-            WhatsAppCampaignDelivery delivery = WhatsAppCampaignDelivery.builder()
-                    .eventId(event.getId())
-                    .attendeeId(attendeeId)
-                    .passId(pass.getId())
-                    .campaignType(schedule.getCampaignType())
-                    .dedupKey(dedupKey)
-                    .recipientMobile(summary.getFormattedMobile())
-                    .recipientName(pass.getAttendee().getFullName())
-                    .templateName(schedule.getTemplateName())
-                    .templateLanguage(schedule.getTemplateLanguage())
-                    .targetEventDayId(firstDay.getId())
-                    .targetDate(firstDay.getEventDate())
-                    .nextFallbackDayId(nextDay != null ? nextDay.getId() : null)
-                    .nextFallbackDate(nextDay != null ? nextDay.getEventDate() : null)
-                    .scheduledAt(targetInstant)
-                    .maxAttemptsPerDay(schedule.getMaxAttempts())
-                    .fallbackEnabled(schedule.isFallbackNextEligibleDay())
-                    .status(WhatsAppCampaignDeliveryStatus.SCHEDULED)
-                    .build();
-
-            try {
-                WhatsAppCampaignDelivery saved = deliveryRepository.save(delivery);
-                scheduledCount++;
-                auditService.logEvent("CAMPAIGN_JOB_SCHEDULED", event.getId(), null, saved.getId(),
-                        attendeeId, pass.getId(), schedule.getTemplateName(), firstDay.getEventDate(),
-                        0, null, null, summary.getFormattedMobile(), null, "SCHEDULED",
-                        "scheduledAt=" + targetInstant + " validDates=" + summary.getFormattedEligibleDates());
-            } catch (DataIntegrityViolationException dive) {
-                // Benign concurrent deduplication guard
+            long durationMs = (System.nanoTime() - startNs) / 1_000_000L;
+            metricsService.recordCampaignScheduleDuration(durationMs, init.eventId(), scheduledCount);
+            return scheduledCount;
+        } finally {
+            transactionTemplate.executeWithoutResult(tx -> {
+                scheduleRepository.renewScheduleLease(scheduleId, null, Instant.now());
+            });
+            if (eventIdForMetrics == null) {
+                long durationMs = (System.nanoTime() - startNs) / 1_000_000L;
+                metricsService.recordCampaignScheduleDuration(durationMs, null, scheduledCount);
             }
         }
+    }
 
-        schedule.setLastExecutedAt(now);
-        schedule.setLastExecutionStatus("OK (" + scheduledCount + " newly scheduled)");
-        schedule.setNextExecutionAt(computeNextEventScheduleInstant(allDays, schedule.getScheduledTime(), zone));
-        schedule.setUpdatedAt(now);
-        scheduleRepository.save(schedule);
-        return scheduledCount;
+    private List<WhatsAppCampaignDelivery> saveDeliveriesSafelyInTx(List<WhatsAppCampaignDelivery> batchToInsert) {
+        try {
+            return Objects.requireNonNull(transactionTemplate.execute(tx -> deliveryRepository.saveAll(batchToInsert)));
+        } catch (DataIntegrityViolationException dive) {
+            List<WhatsAppCampaignDelivery> saved = new ArrayList<>();
+            for (WhatsAppCampaignDelivery candidate : batchToInsert) {
+                try {
+                    WhatsAppCampaignDelivery one = transactionTemplate.execute(tx -> deliveryRepository.save(candidate));
+                    if (one != null) saved.add(one);
+                } catch (DataIntegrityViolationException ignored) {
+                    // Benign concurrent duplicate prevented by uq_wcd_dedup_key
+                }
+            }
+            return saved;
+        }
     }
 
     // =========================================================================
@@ -348,19 +555,18 @@ public class WhatsAppCampaignService {
             throw new InvalidRequestException(validation.errorCode(), validation.errorMessage());
         }
 
-        List<EventPass> targetPasses;
-        if (request.getSelectedPassIds() != null && !request.getSelectedPassIds().isEmpty()) {
-            targetPasses = passRepository.findByEventIdAndIdIn(event.getId(), request.getSelectedPassIds());
-        } else {
-            BulkRecipientFilterRequest filter = request.getFilters() != null
-                    ? request.getFilters()
-                    : BulkRecipientFilterRequest.builder().eventId(event.getId()).build();
-            filter.setEventId(event.getId());
-            List<EventDay> allDays = eventDayRepository.findByEventIdOrderByDayNumberAsc(event.getId());
-            targetPasses = passRepository.findAll(buildBulkRecipientSpec(filter, allDays));
-        }
-
         List<EventDay> allDays = eventDayRepository.findByEventIdOrderByDayNumberAsc(event.getId());
+        boolean hasExplicitIds = request.getSelectedPassIds() != null && !request.getSelectedPassIds().isEmpty();
+        BulkRecipientFilterRequest effectiveFilter = request.getFilters() != null
+                ? request.getFilters()
+                : BulkRecipientFilterRequest.builder().eventId(event.getId()).build();
+        effectiveFilter.setEventId(event.getId());
+
+        int syncThreshold = workerProps != null ? Math.max(50, workerProps.getCampaign().getBulkSyncThreshold()) : 200;
+        long matchedCount = hasExplicitIds
+                ? request.getSelectedPassIds().size()
+                : passRepository.count(buildBulkRecipientSpec(effectiveFilter, allDays));
+        boolean expandSynchronously = hasExplicitIds || matchedCount <= syncThreshold;
 
         Map<String, String> mergedMappings = new LinkedHashMap<>();
         if (request.getVariableMappings() != null) {
@@ -370,7 +576,7 @@ public class WhatsAppCampaignService {
             mergedMappings.putAll(request.getCustomValues());
         }
 
-        String filterJson = writeJsonSafely(request.getFilters());
+        String filterJson = writeJsonSafely(effectiveFilter);
         String mappingsJson = writeJsonSafely(mergedMappings);
 
         Instant now = Instant.now();
@@ -388,6 +594,7 @@ public class WhatsAppCampaignService {
                     .variableMappingsJson(mappingsJson)
                     .headerMediaRef(request.getHeaderMediaUrl())
                     .totalRecipients(0)
+                    .expandCompleted(expandSynchronously)
                     .createdBy(operatorUsername != null ? operatorUsername : "admin")
                     .scheduledAt(now)
                     .build());
@@ -397,15 +604,148 @@ public class WhatsAppCampaignService {
                     .orElseThrow(() -> e);
         }
 
+        if (!expandSynchronously) {
+            triggerAsyncBulkExpansionAfterCommit(campaign.getId());
+            auditService.persistAudit("CAMPAIGN_CREATED", event.getId(), campaign.getId(), null,
+                    cfg.getTemplateName(), null, operatorUsername, null, "QUEUED_ASYNC",
+                    "Large bulk campaign '" + campaign.getName() + "' queued for background paginated expansion (estimated ~" + matchedCount + ").");
+            return toCampaignResponse(campaign);
+        }
+
+        List<EventPass> targetPasses = hasExplicitIds
+                ? passRepository.findByEventIdAndIdIn(event.getId(), request.getSelectedPassIds())
+                : passRepository.findAll(buildBulkRecipientSpec(effectiveFilter, allDays),
+                        PageRequest.of(0, syncThreshold, Sort.by("sequenceNumber", "id"))).getContent();
+
+        List<WhatsAppCampaignDelivery> toSave = buildBulkDeliveriesForSlice(campaign, event, cfg, lang, targetPasses, allDays, new HashSet<>(), now);
+        if (!toSave.isEmpty()) {
+            deliveryRepository.saveAll(toSave);
+        }
+        campaign.setTotalRecipients(toSave.size());
+        campaign.setExpandCompleted(true);
+        if (toSave.isEmpty()) {
+            campaign.setStatus(WhatsAppCampaignJobStatus.COMPLETED);
+            campaign.setCompletedAt(now);
+        }
+        campaign.setUpdatedAt(now);
+        campaignRepository.save(campaign);
+
+        auditService.logEvent("CAMPAIGN_CREATED", event.getId(), campaign.getId(), null,
+                null, null, cfg.getTemplateName(), null, 0, null, null, null, operatorUsername,
+                "CREATED", "recipients=" + toSave.size());
+        auditService.logEvent("CAMPAIGN_RECIPIENTS_RESOLVED", event.getId(), campaign.getId(), null,
+                null, null, cfg.getTemplateName(), null, 0, null, null, null, operatorUsername,
+                "RESOLVED", "matchedPasses=" + targetPasses.size() + ",uniqueDeliveries=" + toSave.size());
+        auditService.persistAudit("CAMPAIGN_CREATED", event.getId(), campaign.getId(), null,
+                cfg.getTemplateName(), null, operatorUsername, null, "CREATED",
+                "Bulk campaign '" + campaign.getName() + "' queued for " + toSave.size() + " recipients.");
+
+        return toCampaignResponse(campaign);
+    }
+
+    public void expandPendingBulkCampaign(UUID campaignId) {
+        int leaseSec = workerProps != null ? Math.max(30, workerProps.getCampaign().getScheduleLeaseSeconds()) : 180;
+        Instant now = Instant.now();
+        if (campaignRepository.claimExpansionAtomically(campaignId, now.plusSeconds(leaseSec), now) == 0) {
+            return;
+        }
+
+        try {
+            BulkInit init = transactionTemplate.execute(tx -> {
+                WhatsAppCampaign c = campaignRepository.findById(campaignId).orElse(null);
+                if (c == null || c.isExpandCompleted()) return null;
+                Event e = c.getEvent();
+                e.getName();
+                BulkRecipientFilterRequest f = null;
+                if (c.getFilterCriteriaJson() != null && !c.getFilterCriteriaJson().isBlank()) {
+                    try {
+                        f = objectMapper.readValue(c.getFilterCriteriaJson(), BulkRecipientFilterRequest.class);
+                    } catch (Exception ignored) {}
+                }
+                if (f == null) f = BulkRecipientFilterRequest.builder().eventId(e.getId()).build();
+                f.setEventId(e.getId());
+                return new BulkInit(e.getId(), e, c.getTemplateName(), c.getTemplateLanguage(), f,
+                        eventDayRepository.findByEventIdOrderByDayNumberAsc(e.getId()), c);
+            });
+            if (init == null) return;
+
+            int batchSize = workerProps != null ? Math.max(50, workerProps.getCampaign().getAttendeeBatchSize()) : 200;
+            int pageNum = 0;
+            int insertedTotal = 0;
+            Set<String> batchPhones = new HashSet<>();
+            Specification<EventPass> spec = buildBulkRecipientSpec(init.filter(), init.allDays());
+            WhatsAppTemplateConfig tplCfg = WhatsAppTemplateConfig.builder()
+                    .templateName(init.templateName())
+                    .language(init.templateLanguage())
+                    .build();
+
+            while (true) {
+                final int p = pageNum;
+                BulkSliceOutcome sliceOutcome = transactionTemplate.execute(tx -> {
+                    List<EventPass> slice = passRepository.findAll(
+                            spec, PageRequest.of(p, batchSize, Sort.by("sequenceNumber", "id"))).getContent();
+                    if (slice.isEmpty()) {
+                        return new BulkSliceOutcome(0, Collections.emptyList());
+                    }
+                    List<WhatsAppCampaignDelivery> deliveries = buildBulkDeliveriesForSlice(
+                            init.campaign(), init.event(), tplCfg,
+                            init.templateLanguage(), slice, init.allDays(), batchPhones, Instant.now());
+                    return new BulkSliceOutcome(slice.size(), deliveries);
+                });
+                if (sliceOutcome == null || sliceOutcome.fetchedCount() == 0) {
+                    break;
+                }
+                if (!sliceOutcome.deliveries().isEmpty()) {
+                    insertedTotal += saveDeliveriesSafelyInTx(sliceOutcome.deliveries()).size();
+                }
+                pageNum++;
+                if (sliceOutcome.fetchedCount() < batchSize) {
+                    break;
+                }
+            }
+
+            final int finalTotal = insertedTotal;
+            transactionTemplate.executeWithoutResult(tx -> {
+                WhatsAppCampaign c = campaignRepository.findById(campaignId).orElse(null);
+                if (c != null) {
+                    long actualCount = deliveryRepository.countByCampaignIdGroupByStatus(campaignId).stream()
+                            .mapToLong(r -> ((Number) r[1]).longValue())
+                            .sum();
+                    c.setTotalRecipients((int) Math.max(finalTotal, actualCount));
+                    c.setExpandCompleted(true);
+                    c.setProcessingLeaseUntil(null);
+                    if (c.getTotalRecipients() == 0) {
+                        c.setStatus(WhatsAppCampaignJobStatus.COMPLETED);
+                        c.setCompletedAt(Instant.now());
+                    }
+                    c.setUpdatedAt(Instant.now());
+                    campaignRepository.save(c);
+                }
+            });
+        } finally {
+            transactionTemplate.executeWithoutResult(tx -> {
+                WhatsAppCampaign c = campaignRepository.findById(campaignId).orElse(null);
+                if (c != null && c.getProcessingLeaseUntil() != null) {
+                    c.setProcessingLeaseUntil(null);
+                    campaignRepository.save(c);
+                }
+            });
+        }
+    }
+
+    private List<WhatsAppCampaignDelivery> buildBulkDeliveriesForSlice(
+            WhatsAppCampaign campaign,
+            Event event,
+            WhatsAppTemplateConfig cfg,
+            String lang,
+            List<EventPass> targetPasses,
+            List<EventDay> allDays,
+            Set<String> batchPhones,
+            Instant now) {
         List<WhatsAppCampaignDelivery> toSave = new ArrayList<>();
-        Set<String> batchPhones = new HashSet<>();
         for (EventPass p : targetPasses) {
             EventEligibilityService.EligibilitySummary summary = eligibilityService.evaluatePassEligibility(p, allDays);
-            if (!summary.isEligible()) {
-                continue;
-            }
-            if (!batchPhones.add(summary.getFormattedMobile())) {
-                // Recipient-level deduplication within the same bulk campaign
+            if (!summary.isEligible() || !batchPhones.add(summary.getFormattedMobile())) {
                 continue;
             }
             String dedupKey = "BULK:" + campaign.getId() + ":" + p.getId();
@@ -428,29 +768,7 @@ public class WhatsAppCampaignService {
                     .status(WhatsAppCampaignDeliveryStatus.PENDING)
                     .build());
         }
-
-        if (!toSave.isEmpty()) {
-            deliveryRepository.saveAll(toSave);
-        }
-        campaign.setTotalRecipients(toSave.size());
-        if (toSave.isEmpty()) {
-            campaign.setStatus(WhatsAppCampaignJobStatus.COMPLETED);
-            campaign.setCompletedAt(now);
-        }
-        campaign.setUpdatedAt(now);
-        campaignRepository.save(campaign);
-
-        auditService.logEvent("CAMPAIGN_CREATED", event.getId(), campaign.getId(), null,
-                null, null, cfg.getTemplateName(), null, 0, null, null, null, operatorUsername,
-                "CREATED", "recipients=" + toSave.size());
-        auditService.logEvent("CAMPAIGN_RECIPIENTS_RESOLVED", event.getId(), campaign.getId(), null,
-                null, null, cfg.getTemplateName(), null, 0, null, null, null, operatorUsername,
-                "RESOLVED", "matchedPasses=" + targetPasses.size() + ",uniqueDeliveries=" + toSave.size());
-        auditService.persistAudit("CAMPAIGN_CREATED", event.getId(), campaign.getId(), null,
-                cfg.getTemplateName(), null, operatorUsername, null, "CREATED",
-                "Bulk campaign '" + campaign.getName() + "' queued for " + toSave.size() + " recipients.");
-
-        return toCampaignResponse(campaign);
+        return toSave;
     }
 
     @Transactional
@@ -878,4 +1196,15 @@ public class WhatsAppCampaignService {
         String s = String.valueOf(v).replace("\"", "\"\"");
         return "\"" + s + "\"";
     }
+
+    private record BulkInit(
+            UUID eventId,
+            Event event,
+            String templateName,
+            String templateLanguage,
+            BulkRecipientFilterRequest filter,
+            List<EventDay> allDays,
+            WhatsAppCampaign campaign) {}
+
+    private record BulkSliceOutcome(int fetchedCount, List<WhatsAppCampaignDelivery> deliveries) {}
 }

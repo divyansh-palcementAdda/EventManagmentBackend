@@ -43,6 +43,7 @@ public class WhatsAppCampaignController {
     private final WhatsAppTemplateTestService templateTestService;
     private final PersonalizedPassArtworkService artworkService;
     private final WhatsAppCampaignRetryService retryService;
+    private final WorkerMetricsService metricsService;
     private final WhatsAppCampaignDeliveryRepository deliveryRepository;
     private final WhatsAppCampaignAuditLogRepository auditLogRepository;
 
@@ -146,15 +147,23 @@ public class WhatsAppCampaignController {
                 campaignService.updateScheduleForEvent(eventId, request, operator)));
     }
 
-    @Operation(summary = "Evaluate and enqueue eligible recipients for an event schedule")
+    @Operation(summary = "Queue asynchronous evaluation of eligible recipients for an event schedule")
     @PostMapping("/events/{eventId}/schedules/{scheduleId}/evaluate")
     @PreAuthorize("hasAnyAuthority('WHATSAPP_CONFIG_MANAGE', 'WHATSAPP_MESSAGE_SEND')")
     public ResponseEntity<ApiResponse<Map<String, Object>>> evaluateSchedule(
             @PathVariable UUID eventId,
             @PathVariable UUID scheduleId) {
-        int count = campaignService.scheduleAutomatedCampaign(scheduleId);
-        return ResponseEntity.ok(ApiResponse.success("Evaluated automated schedule",
-                Map.of("newlyScheduledCount", count)));
+        campaignService.triggerAsyncScheduleEvaluation(scheduleId);
+        return ResponseEntity.accepted().body(ApiResponse.success(
+                "Campaign schedule evaluation queued asynchronously on background planner",
+                Map.of("scheduleId", scheduleId, "queued", true)));
+    }
+
+    @Operation(summary = "Live worker pools, outbox backlog, API latency, and HikariCP metrics")
+    @GetMapping("/metrics")
+    @PreAuthorize("hasAnyAuthority('WHATSAPP_CONFIG_VIEW', 'REPORT_VIEW')")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> getWorkerMetrics() {
+        return ResponseEntity.ok(ApiResponse.success(metricsService.getFullMetricsSnapshot()));
     }
 
     @Operation(summary = "Preview filtered bulk WhatsApp recipients with backend pagination")

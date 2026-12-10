@@ -15,7 +15,8 @@ import java.time.Instant;
 @Entity
 @Table(name = "events", indexes = {
         @Index(name = "idx_events_event_code", columnList = "event_code", unique = true),
-        @Index(name = "idx_events_status", columnList = "status")
+        @Index(name = "idx_events_status", columnList = "status"),
+        @Index(name = "idx_events_status_starts", columnList = "status, starts_at")
 })
 @Getter
 @Setter

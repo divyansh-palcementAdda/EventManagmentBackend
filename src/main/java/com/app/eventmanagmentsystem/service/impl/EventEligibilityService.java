@@ -108,6 +108,66 @@ public class EventEligibilityService {
     }
 
     /**
+     * Evaluates eligibility directly from lightweight batch-loaded columns without requiring
+     * lazy JPA entity traversal (zero N+1 queries). Preserves exact day-validity & December 11/12 formatting.
+     */
+    public EligibilitySummary evaluatePassProjectionEligibility(
+            Event event,
+            RegistrationStatus registrationStatus,
+            String rawMobile,
+            Set<UUID> validDayIdsForPass,
+            List<EventDay> allEventDays) {
+        if (event == null || event.getStatus() == EventStatus.CANCELLED) {
+            return EligibilitySummary.builder().eligible(false).ineligibilityReason("Event missing or cancelled").build();
+        }
+        if (registrationStatus == RegistrationStatus.CANCELLED) {
+            return EligibilitySummary.builder().eligible(false).ineligibilityReason("Attendee registration is CANCELLED").build();
+        }
+        String digits = rawMobile != null ? rawMobile.replaceAll("[^0-9]", "") : "";
+        if (digits.length() < 10) {
+            return EligibilitySummary.builder().eligible(false).ineligibilityReason("Attendee has no valid WhatsApp mobile number").build();
+        }
+        if (allEventDays == null || allEventDays.isEmpty()) {
+            return EligibilitySummary.builder()
+                    .eligible(false)
+                    .ineligibilityReason("No eligible event days configured or matched for pass")
+                    .allEventDays(Collections.emptyList())
+                    .eligibleDays(Collections.emptyList())
+                    .build();
+        }
+
+        List<EventDay> eligibleDays;
+        if (validDayIdsForPass == null || validDayIdsForPass.isEmpty()) {
+            eligibleDays = new ArrayList<>(allEventDays);
+        } else {
+            eligibleDays = allEventDays.stream()
+                    .filter(d -> validDayIdsForPass.contains(d.getId()))
+                    .collect(Collectors.toList());
+        }
+        eligibleDays.sort(Comparator.comparing(EventDay::getEventDate, Comparator.nullsLast(Comparator.naturalOrder()))
+                .thenComparingInt(EventDay::getDayNumber));
+
+        if (eligibleDays.isEmpty()) {
+            return EligibilitySummary.builder()
+                    .eligible(false)
+                    .ineligibilityReason("No eligible event days configured or matched for pass")
+                    .allEventDays(allEventDays)
+                    .eligibleDays(Collections.emptyList())
+                    .build();
+        }
+
+        return EligibilitySummary.builder()
+                .eligible(true)
+                .allEventDays(allEventDays)
+                .eligibleDays(eligibleDays)
+                .firstEligibleDay(eligibleDays.get(0))
+                .formattedEligibleDates(formatEligibleDates(eligibleDays, allEventDays))
+                .formattedMobile(BotsenseApiClient.formatPhoneNumber(rawMobile))
+                .eventZone(resolveEventZone(event, null))
+                .build();
+    }
+
+    /**
      * Empty {@code pass.getValidDays()} explicitly means the pass is valid for ALL event days.
      */
     public List<EventDay> resolveEligibleDays(EventPass pass, List<EventDay> allEventDays) {

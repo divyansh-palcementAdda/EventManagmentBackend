@@ -1,5 +1,6 @@
 package com.app.eventmanagmentsystem.service.impl;
 
+import com.app.eventmanagmentsystem.config.BackgroundProcessingProperties;
 import com.app.eventmanagmentsystem.config.BotsenseProperties;
 import com.app.eventmanagmentsystem.model.*;
 import com.app.eventmanagmentsystem.model.enums.*;
@@ -11,9 +12,11 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -21,6 +24,9 @@ import org.springframework.transaction.support.TransactionTemplate;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Durable campaign worker processing due automated campaign reminders and bulk messages.
@@ -41,16 +47,23 @@ public class WhatsAppCampaignProcessor {
     private final WhatsAppSettingsService settingsService;
     private final WhatsAppTemplateConfigurationService templateConfigService;
     private final EventEligibilityService eligibilityService;
-    private final PersonalizedPassArtworkService artworkService;
+    private final PassImageWorkerService imageWorkerService;
     private final WhatsAppCampaignRetryService retryService;
     private final WhatsAppCampaignAuditService auditService;
     private final BotsenseApiClient botsenseApiClient;
     private final BotsenseProperties botsenseProperties;
+    private final BackgroundProcessingProperties workerProps;
+    private final WorkerMetricsService metricsService;
     private final TransactionTemplate transactionTemplate;
     private final ObjectMapper objectMapper;
 
+    @Qualifier("campaignDispatchExecutor")
+    private final ThreadPoolTaskExecutor campaignDispatchExecutor;
+
     @Value("${app.whatsapp.campaign.rate-limit-delay-ms:60}")
     private long rateLimitDelayMs;
+
+    private final AtomicLong nextAllowedDispatchNs = new AtomicLong(0L);
 
     @Scheduled(fixedDelayString = "${app.whatsapp.campaign.poll-delay-ms:15000}",
                initialDelayString = "${app.whatsapp.campaign.initial-delay-ms:25000}")
@@ -63,10 +76,12 @@ public class WhatsAppCampaignProcessor {
         // 1. Recover crashed workers / expired leases safely into UNKNOWN
         retryService.recoverExpiredProcessingLeases();
 
-        // 2. Reconcile any UNKNOWN deliveries before claiming new work
+        // 2. Reconcile bounded batch of UNKNOWN deliveries outside any DB transaction
         retryService.reconcileUnknownDeliveries();
 
-        // 3. Query due delivery IDs
+        // 3. Query bounded batch of due delivery IDs
+        int batchSize = workerProps != null ? Math.max(1, workerProps.getCampaign().getDispatchBatchSize()) : BATCH_SIZE;
+        int leaseSec = workerProps != null ? Math.max(30, workerProps.getCampaign().getLeaseSeconds()) : (int) LEASE_DURATION.getSeconds();
         Instant now = Instant.now();
         List<UUID> dueIds = deliveryRepository.findDueDeliveryIds(
                 now,
@@ -76,37 +91,60 @@ public class WhatsAppCampaignProcessor {
                         WhatsAppCampaignDeliveryStatus.DEFERRED_TO_NEXT_ELIGIBLE_DAY
                 ),
                 WhatsAppCampaignDeliveryStatus.RETRY_WAIT,
-                PageRequest.of(0, BATCH_SIZE)
+                PageRequest.of(0, batchSize)
         );
 
         if (dueIds == null || dueIds.isEmpty()) {
             return;
         }
 
-        Set<UUID> touchedCampaignIds = new HashSet<>();
-        for (int i = 0; i < dueIds.size(); i++) {
-            UUID deliveryId = dueIds.get(i);
+        Set<UUID> touchedCampaignIds = ConcurrentHashMap.newKeySet();
+        List<CompletableFuture<Void>> futures = new ArrayList<>(dueIds.size());
+        for (UUID deliveryId : dueIds) {
             Instant claimTime = Instant.now();
-            Instant leaseUntil = claimTime.plus(LEASE_DURATION);
+            Instant leaseUntil = claimTime.plusSeconds(leaseSec);
             int claimed = claimDeliveryAtomically(deliveryId, leaseUntil, claimTime);
             if (claimed > 0) {
-                WhatsAppCampaignDelivery processed = processClaimedDelivery(deliveryId);
-                if (processed != null && processed.getCampaignId() != null) {
-                    touchedCampaignIds.add(processed.getCampaignId());
-                }
-                if (rateLimitDelayMs > 0 && i < dueIds.size() - 1) {
-                    try {
-                        Thread.sleep(rateLimitDelayMs);
-                    } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
-                        break;
+                futures.add(CompletableFuture.runAsync(() -> {
+                    awaitRateLimitSlot();
+                    WhatsAppCampaignDelivery processed = processClaimedDelivery(deliveryId);
+                    if (processed != null && processed.getCampaignId() != null) {
+                        touchedCampaignIds.add(processed.getCampaignId());
                     }
-                }
+                }, campaignDispatchExecutor));
             }
+        }
+
+        if (!futures.isEmpty()) {
+            CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
         }
 
         for (UUID campaignId : touchedCampaignIds) {
             refreshCampaignStatus(campaignId);
+        }
+    }
+
+    private void awaitRateLimitSlot() {
+        long effectiveDelayMs = workerProps != null
+                ? Math.max(rateLimitDelayMs, workerProps.getWhatsapp().getRateLimitDelayMs())
+                : rateLimitDelayMs;
+        if (effectiveDelayMs <= 0) return;
+        long delayNs = effectiveDelayMs * 1_000_000L;
+        while (true) {
+            long nowNs = System.nanoTime();
+            long prev = nextAllowedDispatchNs.get();
+            long slotNs = Math.max(nowNs, prev + delayNs);
+            if (nextAllowedDispatchNs.compareAndSet(prev, slotNs)) {
+                long waitNs = slotNs - nowNs - delayNs;
+                if (waitNs > 1_000_000L) {
+                    try {
+                        Thread.sleep(waitNs / 1_000_000L);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return;
+            }
         }
     }
 
@@ -161,7 +199,7 @@ public class WhatsAppCampaignProcessor {
                     byte[] imgBytes = null;
                     String uploadFilename = "campaign-" + d.getId() + ".png";
                     if (artifactPath != null && !artifactPath.isBlank()) {
-                        imgBytes = artworkService.loadOrReadExistingArtifact(artifactPath);
+                        imgBytes = imageWorkerService.loadOrReadExistingArtifact(artifactPath, d.getPassId());
                     }
                     if (imgBytes == null || imgBytes.length == 0) {
                         PersonalizedPassArtworkService.GeneratedArtifact gen = generateArtworkForDelivery(d, dispatchData);
@@ -263,37 +301,30 @@ public class WhatsAppCampaignProcessor {
                 attemptNum, null, null, d.getRecipientMobile(), null, "DISPATCHING", null);
 
         BotsenseMessageResponse response;
+        long sendStartNs = System.nanoTime();
         try {
             List<BotsenseMessageRequest.Component> components = templateConfigService.buildValidatedComponents(
                     validation, numericMediaId, imageLink, dispatchData.bodyValues);
             response = botsenseApiClient.sendTemplateMessage(
                     d.getRecipientMobile(), d.getTemplateName(), validation.language(), components);
         } catch (Exception sendEx) {
+            metricsService.recordWhatsAppDispatch((System.nanoTime() - sendStartNs) / 1_000_000L, "FAILED",
+                    d.getCampaignId(), d.getId(), d.getPassId());
             retryService.handleDispatchOutcome(deliveryId, null, sendEx, false, null, null);
             return deliveryRepository.findById(deliveryId).orElse(d);
         }
 
         retryService.handleDispatchOutcome(deliveryId, response, null, false, null, null);
         WhatsAppCampaignDelivery updated = deliveryRepository.findById(deliveryId).orElse(d);
+        metricsService.recordWhatsAppDispatch((System.nanoTime() - sendStartNs) / 1_000_000L,
+                updated.getStatus().name(), d.getCampaignId(), d.getId(), d.getPassId());
         logOutcomeToMessageLog(updated);
         return updated;
     }
 
     private PersonalizedPassArtworkService.GeneratedArtifact generateArtworkForDelivery(
             WhatsAppCampaignDelivery d, ResolvedDispatchData dispatchData) {
-        if ("MIDNIGHT_REMINDER".equalsIgnoreCase(dispatchData.artworkType)
-                || d.getCampaignType() == WhatsAppCampaignType.MIDNIGHT_PASS_REMINDER) {
-            return d.getPassId() != null ? artworkService.generatePersonalizedMidnightReminder(d.getPassId(), d.getId()) : null;
-        }
-        if ("GATE_REMINDER".equalsIgnoreCase(dispatchData.artworkType)
-                || d.getCampaignType() == WhatsAppCampaignType.GATE_OPEN_REMINDER) {
-            return d.getPassId() != null ? artworkService.generatePersonalizedEntryPassReminder(d.getPassId(), d.getId()) : null;
-        }
-        if ("ITINERARY_STATIC".equalsIgnoreCase(dispatchData.artworkType)
-                || d.getCampaignType() == WhatsAppCampaignType.ITINERARY) {
-            return artworkService.loadStaticItineraryArtwork();
-        }
-        return null;
+        return imageWorkerService.prepareCampaignArtwork(d, dispatchData.artworkType);
     }
 
     private ResolvedDispatchData resolveDispatchContext(WhatsAppCampaignDelivery d) {

@@ -10,6 +10,9 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
 
+import java.time.Instant;
+import java.util.Collection;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -21,6 +24,17 @@ public interface EventRepository extends JpaRepository<Event, UUID> {
     boolean existsByEventCode(String eventCode);
 
     Page<Event> findByStatus(EventStatus status, Pageable pageable);
+
+    long countByStatus(EventStatus status);
+
+    long countByStatusIn(Collection<EventStatus> statuses);
+
+    @Query("SELECT e FROM Event e WHERE e.status = :status AND e.startsAt > :startAfter AND e.startsAt < :startBefore ORDER BY e.startsAt ASC")
+    List<Event> findUpcomingEventsInWindow(
+            @Param("status") EventStatus status,
+            @Param("startAfter") Instant startAfter,
+            @Param("startBefore") Instant startBefore,
+            Pageable pageable);
 
     /**
      * Atomically increments pass_sequence_counter and returns the new value.

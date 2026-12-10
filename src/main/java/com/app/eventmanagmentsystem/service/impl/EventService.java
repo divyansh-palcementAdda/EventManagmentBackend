@@ -197,16 +197,10 @@ public class EventService {
     @Transactional(readOnly = true)
     public DashboardStatsResponse getDashboardStats() {
         long totalEvents = eventRepository.count();
-        long activeEvents = eventRepository.findAll().stream()
-                .filter(e -> e.getStatus() == EventStatus.ACTIVE || e.getStatus() == EventStatus.PUBLISHED)
-                .count();
-        long upcomingEvents = eventRepository.findAll().stream()
-                .filter(e -> e.getStatus() == EventStatus.DRAFT)
-                .count();
+        long activeEvents = eventRepository.countByStatusIn(List.of(EventStatus.ACTIVE, EventStatus.PUBLISHED));
+        long upcomingEvents = eventRepository.countByStatus(EventStatus.DRAFT);
         long totalPassesGenerated = eventPassRepository.count();
-        long totalPassesActivated = eventPassRepository.findAll().stream()
-                .filter(p -> p.getStatus() == PassStatus.ACTIVATED)
-                .count();
+        long totalPassesActivated = eventPassRepository.countByStatus(PassStatus.ACTIVATED);
         long totalAttendees = attendeeRepository.count();
         long totalCheckIns = checkInRepository.count();
 

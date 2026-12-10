@@ -66,4 +66,11 @@ public interface WhatsAppOutboxRepository extends JpaRepository<WhatsAppOutbox, 
     Optional<WhatsAppOutbox> findByProviderMessageId(String providerMessageId);
 
     List<WhatsAppOutbox> findByStatus(WhatsAppOutboxStatus status);
+
+    @Query("SELECT o FROM WhatsAppOutbox o WHERE o.status = :status ORDER BY o.unknownOutcomeAt ASC, o.createdAt ASC")
+    List<WhatsAppOutbox> findByStatusLimited(@Param("status") WhatsAppOutboxStatus status, Pageable pageable);
+
+    long countByStatus(WhatsAppOutboxStatus status);
+
+    long countByStatusIn(List<WhatsAppOutboxStatus> statuses);
 }

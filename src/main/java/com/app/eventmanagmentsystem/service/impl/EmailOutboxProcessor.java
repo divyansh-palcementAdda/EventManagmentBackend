@@ -1,5 +1,6 @@
 package com.app.eventmanagmentsystem.service.impl;
 
+import com.app.eventmanagmentsystem.config.BackgroundProcessingProperties;
 import com.app.eventmanagmentsystem.model.EmailOutbox;
 import com.app.eventmanagmentsystem.model.enums.EmailOutboxStatus;
 import com.app.eventmanagmentsystem.model.enums.NotificationType;
@@ -10,6 +11,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.mail.internet.MimeMessage;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.ByteArrayResource;
 import org.springframework.data.domain.PageRequest;
@@ -17,23 +19,22 @@ import org.springframework.mail.SimpleMailMessage;
 import org.springframework.mail.javamail.JavaMailSender;
 import org.springframework.mail.javamail.MimeMessageHelper;
 import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 
 /**
- * Scheduled email outbox processor.
+ * Independent scheduled email outbox processor running on {@code emailWorkerExecutor}.
  *
- * <p>Polls the email_outbox table for PENDING records whose next_retry_at is in the past.
- * Delivery is attempted asynchronously after the activation transaction commits.
- * Failure increments the attempt count and schedules a retry with exponential backoff.
- * After max attempts the record is marked FAILED — the pass remains activated.
- *
- * <p>For pass activations, dispatches a rich HTML email with the original artwork
- * and dynamically composited QR and sequence number embedded via inline Content-ID (CID).
+ * <p>Uses atomic lease claiming ({@link EmailOutboxStatus#PROCESSING}) and expired-lease recovery
+ * so multiple bounded worker threads never double-send emails, while staying completely isolated
+ * from WhatsApp outbox/campaign latencies or failures.
  *
  * <p>SMTP credentials are never logged.
  */
@@ -49,6 +50,11 @@ public class EmailOutboxProcessor {
     private final PassImageService passImageService;
     private final ObjectMapper objectMapper;
     private final TransactionTemplate transactionTemplate;
+    private final BackgroundProcessingProperties workerProps;
+    private final WorkerMetricsService metricsService;
+
+    @Qualifier("emailWorkerExecutor")
+    private final ThreadPoolTaskExecutor emailWorkerExecutor;
 
     @Value("${app.mail.from:noreply@eventpass.local}")
     private String fromAddress;
@@ -65,28 +71,90 @@ public class EmailOutboxProcessor {
      */
     @Scheduled(fixedDelayString = "${app.mail.outbox.poll-delay-ms:30000}")
     public void processOutbox() {
-        List<EmailOutbox> pending = transactionTemplate.execute(status ->
-                outboxRepository.findPendingReadyForDelivery(
-                        EmailOutboxStatus.PENDING, Instant.now(), PageRequest.of(0, batchSize)));
+        recoverExpiredProcessingLeases();
 
-        if (pending == null || pending.isEmpty()) {
+        int effectiveBatch = workerProps != null && workerProps.getEmail().getBatchSize() > 0
+                ? workerProps.getEmail().getBatchSize()
+                : batchSize;
+        int leaseSec = workerProps != null ? Math.max(30, workerProps.getEmail().getLeaseSeconds()) : 120;
+
+        Instant now = Instant.now();
+        List<UUID> candidateIds = transactionTemplate.execute(status ->
+                outboxRepository.findPendingIdsReadyForDelivery(
+                        EmailOutboxStatus.PENDING, now, PageRequest.of(0, effectiveBatch)));
+
+        if (candidateIds == null || candidateIds.isEmpty()) {
             return;
         }
 
-        for (int i = 0; i < pending.size(); i++) {
-            attemptDelivery(pending.get(i));
-            if (i + 1 < pending.size()) {
-                try {
-                    Thread.sleep(200);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    break;
+        List<UUID> claimedIds = new ArrayList<>(candidateIds.size());
+        for (UUID id : candidateIds) {
+            Instant claimNow = Instant.now();
+            Instant leaseUntil = claimNow.plusSeconds(leaseSec);
+            Integer claimed = transactionTemplate.execute(status ->
+                    outboxRepository.claimRecord(id, EmailOutboxStatus.PENDING, EmailOutboxStatus.PROCESSING, leaseUntil, claimNow));
+            if (claimed != null && claimed > 0) {
+                claimedIds.add(id);
+            }
+        }
+
+        if (claimedIds.isEmpty()) {
+            return;
+        }
+
+        long perMsgDelayMs = workerProps != null ? Math.max(0L, workerProps.getEmail().getPerMessageDelayMs()) : 100L;
+        if (claimedIds.size() > 1 && emailWorkerExecutor != null) {
+            List<CompletableFuture<Void>> futures = new ArrayList<>(claimedIds.size());
+            for (UUID id : claimedIds) {
+                futures.add(CompletableFuture.runAsync(() -> attemptDeliveryById(id, perMsgDelayMs), emailWorkerExecutor));
+            }
+            CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
+        } else {
+            for (UUID id : claimedIds) {
+                attemptDeliveryById(id, perMsgDelayMs);
+            }
+        }
+    }
+
+    public void recoverExpiredProcessingLeases() {
+        transactionTemplate.executeWithoutResult(status -> {
+            Instant now = Instant.now();
+            List<EmailOutbox> expired = outboxRepository.findExpiredProcessing(EmailOutboxStatus.PROCESSING, now);
+            for (EmailOutbox e : expired) {
+                int attempts = e.getAttemptCount() + 1;
+                e.setAttemptCount(attempts);
+                e.setProcessingLeaseUntil(null);
+                e.setLastError("Worker lease expired during email processing; safely recovered.");
+                if (attempts >= Math.min(e.getMaxAttempts(), maxAttempts)) {
+                    e.setStatus(EmailOutboxStatus.FAILED);
+                } else {
+                    e.setStatus(EmailOutboxStatus.PENDING);
+                    long backoffMinutes = (long) Math.pow(2, attempts);
+                    e.setNextRetryAt(now.plusSeconds(backoffMinutes * 60));
                 }
+                e.setUpdatedAt(now);
+                outboxRepository.save(e);
+            }
+        });
+    }
+
+    private void attemptDeliveryById(UUID recordId, long delayMs) {
+        EmailOutbox record = transactionTemplate.execute(status -> outboxRepository.findById(recordId).orElse(null));
+        if (record == null) {
+            return;
+        }
+        attemptDelivery(record);
+        if (delayMs > 0) {
+            try {
+                Thread.sleep(delayMs);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
             }
         }
     }
 
     private void attemptDelivery(EmailOutbox record) {
+        long startNs = System.nanoTime();
         try {
             boolean sent = false;
 
@@ -113,30 +181,38 @@ public class EmailOutboxProcessor {
             }
 
             transactionTemplate.executeWithoutResult(status -> {
-                record.setStatus(EmailOutboxStatus.SENT);
-                record.setSentAt(Instant.now());
-                outboxRepository.save(record);
+                EmailOutbox fresh = outboxRepository.findById(record.getId()).orElse(record);
+                fresh.setStatus(EmailOutboxStatus.SENT);
+                fresh.setSentAt(Instant.now());
+                fresh.setProcessingLeaseUntil(null);
+                fresh.setUpdatedAt(Instant.now());
+                outboxRepository.save(fresh);
             });
-            log.info("Email sent to {} for type {}", record.getRecipientEmail(), record.getNotificationType());
+            metricsService.recordEmailDelivery((System.nanoTime() - startNs) / 1_000_000L, true, record.getId());
+            log.info("Email sent for type {} outboxId={}", record.getNotificationType(), record.getId());
 
         } catch (Exception e) {
+            metricsService.recordEmailDelivery((System.nanoTime() - startNs) / 1_000_000L, false, record.getId());
             transactionTemplate.executeWithoutResult(status -> {
-                int attempts = record.getAttemptCount() + 1;
-                record.setAttemptCount(attempts);
-                record.setLastError(sanitizeError(e.getMessage()));
+                EmailOutbox fresh = outboxRepository.findById(record.getId()).orElse(record);
+                int attempts = fresh.getAttemptCount() + 1;
+                fresh.setAttemptCount(attempts);
+                fresh.setProcessingLeaseUntil(null);
+                fresh.setUpdatedAt(Instant.now());
+                fresh.setLastError(sanitizeError(e.getMessage()));
 
-                if (attempts >= Math.min(record.getMaxAttempts(), maxAttempts)) {
-                    record.setStatus(EmailOutboxStatus.FAILED);
-                    log.warn("Email permanently failed for recipient {} after {} attempts",
-                            record.getRecipientEmail(), attempts);
+                if (attempts >= Math.min(fresh.getMaxAttempts(), maxAttempts)) {
+                    fresh.setStatus(EmailOutboxStatus.FAILED);
+                    log.warn("Email permanently failed for outboxId {} after {} attempts",
+                            fresh.getId(), attempts);
                 } else {
-                    // Exponential backoff: 2^attempt minutes
+                    fresh.setStatus(EmailOutboxStatus.PENDING);
                     long backoffMinutes = (long) Math.pow(2, attempts);
-                    record.setNextRetryAt(Instant.now().plusSeconds(backoffMinutes * 60));
-                    log.warn("Email delivery failed (attempt {}), next retry in {} minutes: {}",
-                            attempts, backoffMinutes, e.getMessage());
+                    fresh.setNextRetryAt(Instant.now().plusSeconds(backoffMinutes * 60));
+                    log.warn("Email delivery failed (outboxId={}, attempt {}), next retry in {} minutes: {}",
+                            fresh.getId(), attempts, backoffMinutes, e.getMessage());
                 }
-                outboxRepository.save(record);
+                outboxRepository.save(fresh);
             });
         }
     }
